@@ -1,0 +1,15 @@
+<Window
+    x:Class="WinUiSpike.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:tray="using:H.NotifyIcon"
+    Title="MimiWire WinUI Spike">
+    <Window.SystemBackdrop>
+        <MicaBackdrop />
+    </Window.SystemBackdrop>
+    <Grid x:Name="Root" Padding="24">
+        <tray:TaskbarIcon x:Name="SpikeTray" ToolTipText="MimiWire WinUI Spike" NoLeftClickDelay="True" />
+        <TextBlock x:Name="ResultText" Style="{StaticResource SpikeResultStyle}"
+                   Text="{x:Bind NativeResult, Mode=OneTime}" />
+    </Grid>
+</Window>

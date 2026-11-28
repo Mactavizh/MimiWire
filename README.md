@@ -1,0 +1,18 @@
+# MimiWire
+
+开源、免费、低延迟的 **Windows 11（原生 WinUI 3）⇄ Android 17（原生 Material Design 3）** 双向跨设备音频桥梁，支持局域网（UDP/TCP）、有线（ADB Forward / USB 网络共享）与蓝牙（RFCOMM + Opus）三大传输通道。
+
+## 核心架构
+- **`core/`**：跨平台 C11/C++20 共享实时 DSP 核心（静态链接 `libopus 1.5.2` + `speexdsp 1.2.1`、应用层 RED 冗余抗丢包、双层自适应抖动缓冲 + 硬件时钟漂移补偿、无锁 SPSC 音频环、确定性 `ChaosLink` 仿真器）。Windows 端用 `Zig` 零 MSVC 编译为 `mimiwire_core.dll`，Android 端用 NDK r28+ 编译为 16 KB 页对齐 `libmimiwire_core.so`。
+- **`windows/`**：.NET 10 LTS 原生 WinUI 3（Unpackaged Self-Contained x64），零 Visual Studio 依赖纯 CLI 构建；WASAPI 低延迟渲染 + Win11 进程排除 Loopback + 虚拟麦克风端点路由。
+- **`android/`**：Kotlin + Jetpack Compose Material 3（Dynamic Color），支持标准 `MediaProjection` + `AudioPlaybackCapture`（含自动静音手机外放）以及面向 Root / ADB 设备的专业捕获扩展。
+- **`docs/specs/`**：6 份冻结架构契约与加密/协议审计说明。
+- **`tests/golden/`**：跨端加密握手（ECDH P-256 + ECDSA P1363 + HKDF-SHA256 + AES-256-GCM）、帧格式、防重放与 Opus 互解黄金测试向量。
+
+## 里程碑进展
+- [x] **Phase 0**：E 盘隔离工具链、6 份契约冻结与黄金向量校验、共享 C/C++ 核心 30 分钟仿真通关、Win11 / Android 17 真机四大 Spike 全部验证通过（详见 [docs/PHASE0_SPIKE_REPORT.md](docs/PHASE0_SPIKE_REPORT.md)）。
+- [ ] **Phase 1 (MVP v0.1)**：手机媒体声音 → 电脑扬声器（ADB Forward + LAN UDP/TCP，加密握手、诊断面板、WinUI 3 + MD3 真机联调）。
+- [ ] **Phase 2 (v0.2)**：电脑声音 → 手机扬声器、手机麦克风 → 电脑虚拟麦克风、二维码扫码配对与 5 档预设 + 自定义参数。
+- [ ] **Phase 3 (v0.3)**：日常可用版（托盘销毁省内存、默认设备跟随、快捷磁贴、断线自动重连、未压缩 PCM、发布打包）。
+- [ ] **Phase 4 (v0.4)**：蓝牙 RFCOMM 抗卡顿引擎 + Root / ADB Shell 专业捕获模式。
+- [ ] **Phase 5 (v1.0)**：电脑麦克风监听/对讲、通道快速切换与终版双端审计发布。

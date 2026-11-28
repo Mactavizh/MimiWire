@@ -1,0 +1,49 @@
+# MimiWire build & tool artifacts
+.codex-collab/
+.cache/
+.vs/
+.idea/
+*.user
+*.suo
+*.log
+*.jsonl
+
+# .NET / WinUI 3
+**/bin/
+**/obj/
+**/AppPackages/
+**/BundleArtifacts/
+*.msix
+*.appx
+*.pfx
+
+# C/C++ Core
+core/build/
+core/zig-out/
+core/.zig-cache/
+**/*.dll
+**/*.lib
+**/*.pdb
+**/*.so
+**/*.a
+**/*.o
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/**/build/
+android/captures/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Spike / temp outputs
+spikes/**/bin/
+spikes/**/obj/
+spikes/**/build/
+spikes/**/NuGet.Config
+spikes/**/local.properties
+spikes/logs/
+spikes/**/*.json
+!tests/golden/*.json
