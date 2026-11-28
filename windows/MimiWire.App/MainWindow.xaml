@@ -1,0 +1,36 @@
+<Window x:Class="MimiWire.App.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:tray="using:H.NotifyIcon" Title="MimiWire">
+ <Window.SystemBackdrop><MicaBackdrop Kind="BaseAlt" /></Window.SystemBackdrop>
+ <Grid x:Name="Root" RowDefinitions="48,*">
+  <tray:TaskbarIcon x:Name="Tray" ToolTipText="MimiWire" NoLeftClickDelay="True" />
+  <Grid x:Name="TitleBar" Grid.Row="0" Padding="20,0"><TextBlock Text="MimiWire" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" /></Grid>
+  <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="LeftCompact" IsSettingsVisible="False" SelectionChanged="Nav_SelectionChanged">
+   <NavigationView.MenuItems>
+    <NavigationViewItem Content="连接与控制台" Tag="home" Icon="Home" />
+    <NavigationViewItem Content="实时诊断" Tag="diagnostics" Icon="Library" />
+    <NavigationViewItem Content="设置与关于" Tag="settings" Icon="Setting" />
+   </NavigationView.MenuItems>
+   <ScrollViewer VerticalScrollBarVisibility="Auto"><Grid Padding="24,12,32,32">
+    <StackPanel x:Name="HomePage" Spacing="16" MaxWidth="1050" HorizontalAlignment="Stretch">
+     <TextBlock Text="连接与控制台" Style="{StaticResource TitleTextBlockStyle}" />
+     <Border Style="{StaticResource CardBorderStyle}" Padding="20"><StackPanel Spacing="8"><TextBlock Text="连接状态" Style="{StaticResource SubtitleTextBlockStyle}" /><TextBlock x:Name="StatusText" TextWrapping="Wrap" /><TextBlock x:Name="ConnectionDetails" Opacity="0.75" /></StackPanel></Border>
+     <Border Style="{StaticResource CardBorderStyle}" Padding="20"><StackPanel Spacing="12"><TextBlock Text="连接配置" Style="{StaticResource SubtitleTextBlockStyle}" />
+      <ComboBox x:Name="Transport" Header="传输方式" SelectedIndex="0" SelectionChanged="Transport_Changed"><ComboBoxItem Content="USB (ADB)"/><ComboBoxItem Content="局域网 (Wi-Fi)"/></ComboBox>
+      <StackPanel x:Name="UsbPanel" Spacing="8"><Button Content="刷新设备" Click="RefreshAdb_Click"/><ComboBox x:Name="AdbDevices" Header="ADB 设备" MinWidth="320"/></StackPanel>
+      <StackPanel x:Name="LanPanel" Spacing="8" Visibility="Collapsed"><Button Content="扫描局域网" Click="Scan_Click"/><ComboBox x:Name="LanDevices" Header="发现的手机" MinWidth="320" SelectionChanged="LanDevices_Changed"/><TextBox x:Name="Host" Header="IP 地址" PlaceholderText="192.168.1.2"/><TextBox x:Name="Port" Header="端口" Text="49160" InputScope="Number"/></StackPanel>
+      <StackPanel Orientation="Horizontal" Spacing="8"><Button Content="连接" Click="Connect_Click"/><Button Content="断开" Click="Disconnect_Click"/></StackPanel><TextBlock x:Name="Message" TextWrapping="Wrap" />
+     </StackPanel></Border>
+     <Border Style="{StaticResource CardBorderStyle}" Padding="20"><StackPanel Spacing="12"><TextBlock Text="手机媒体声音 → 电脑扬声器" Style="{StaticResource SubtitleTextBlockStyle}"/><TextBlock x:Name="AudioStatus" TextWrapping="Wrap"/>
+      <ComboBox x:Name="Outputs" Header="电脑输出设备" MinWidth="320" SelectionChanged="Outputs_Changed"/><Button Content="刷新输出设备" Click="RefreshOutputs_Click"/>
+      <ToggleSwitch x:Name="Mute" Header="本地静音" Toggled="Mute_Toggled"/>
+      <Grid ColumnDefinitions="24,*" RowDefinitions="Auto,Auto" RowSpacing="8"><TextBlock Text="L"/><ProgressBar x:Name="LeftMeter" Grid.Column="1" Maximum="1"/><TextBlock Text="R" Grid.Row="1"/><ProgressBar x:Name="RightMeter" Grid.Row="1" Grid.Column="1" Maximum="1"/></Grid>
+      <ComboBox x:Name="Buffer" Header="接收端缓冲" SelectedIndex="0" SelectionChanged="Config_Changed"><ComboBoxItem Content="均衡 (40 ms)"/><ComboBoxItem Content="低延迟 (20 ms)"/><ComboBoxItem Content="高缓冲 (80 ms)"/></ComboBox>
+      <ToggleSwitch x:Name="Adaptive" Header="自适应缓冲" IsOn="True" Toggled="Config_Toggled"/><Slider x:Name="Gain" Header="软件增益 (dB)" Minimum="-12" Maximum="12" StepFrequency="1" ValueChanged="Gain_Changed"/>
+     </StackPanel></Border>
+     <Border Style="{StaticResource CardBorderStyle}" Padding="20" Opacity="0.6"><StackPanel Spacing="8"><TextBlock Text="即将开放 · Phase 2+" Style="{StaticResource SubtitleTextBlockStyle}"/><TextBlock Text="电脑系统声音 → 手机扬声器"/><TextBlock Text="手机麦克风 → 电脑虚拟麦克风"/><TextBlock Text="电脑麦克风 → 手机监听"/></StackPanel></Border>
+    </StackPanel>
+    <StackPanel x:Name="DiagnosticsPage" Visibility="Collapsed" Spacing="16" MaxWidth="1050" HorizontalAlignment="Stretch"><TextBlock Text="实时诊断" Style="{StaticResource TitleTextBlockStyle}"/><Border Style="{StaticResource CardBorderStyle}" Padding="20"><TextBlock x:Name="Metrics" FontFamily="Consolas" TextWrapping="Wrap" LineHeight="30"/></Border><Button Content="打开 JSONL 日志目录" Click="OpenLogs_Click"/></StackPanel>
+    <StackPanel x:Name="SettingsPage" Visibility="Collapsed" Spacing="16" MaxWidth="1050" HorizontalAlignment="Stretch"><TextBlock Text="设置与关于" Style="{StaticResource TitleTextBlockStyle}"/><Border Style="{StaticResource CardBorderStyle}" Padding="20"><StackPanel Spacing="12"><ToggleSwitch x:Name="MinimizeToTray" Header="关闭窗口时最小化到托盘"/><TextBlock Text="MimiWire v0.1 · Phase 1 MVP"/><TextBlock x:Name="AbiStatus" TextWrapping="Wrap"/><TextBlock Text="Windows 11 · WASAPI 共享模式 · USB ADB / 局域网" TextWrapping="Wrap"/></StackPanel></Border></StackPanel>
+   </Grid></ScrollViewer>
+  </NavigationView>
+ </Grid>
+</Window>

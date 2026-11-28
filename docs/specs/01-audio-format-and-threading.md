@@ -54,7 +54,7 @@ Do NOT merge network jitter handling and hardware clock drift compensation into 
 ### Android 17 (OnePlus 13T / Moto edge s XT2125-4)
 - **Standard App Capture (`MediaProjection` + `AudioPlaybackCapture`)**:
   - Single-use token lifecycle: obtain user consent → start `mediaProjection` FGS → call `registerCallback(onStop)` → create `AudioRecord` (NO dummy `VirtualDisplay`).
-  - Capture usages: `USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`; ALWAYS call `excludeUid(myUid)`.
+  - Capture usages: `USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`; call `excludeUid(myUid)` by default (and MANDATORY whenever stream 2 PC→Phone playback is active; may only be disabled for unidirectional diagnostic self-tone loopback tests when stream 2 is stopped).
   - Playback `AudioTrack` / Oboe output MUST set `ALLOW_CAPTURE_BY_NONE` to prevent bidirectional loopback howling.
 - **Optional Root / ADB Shell Capture (`IAudioSource` External PCM Provider)**:
   - `IAudioSource` abstracts audio acquisition so a privileged helper process (via `su` on rooted devices or `adb shell app_process` reusing the same APK) can capture via `REMOTE_SUBMIX` / system capture and feed canonical 48 kHz PCM over a local Unix abstract socket, enabling zero-popup start, lock-screen survival, and automatic phone speaker muting.

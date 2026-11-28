@@ -1,0 +1,166 @@
+package com.mimiwire.app.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.os.bundleOf
+import com.mimiwire.app.BuildConfig
+import com.mimiwire.app.service.Commands
+import com.mimiwire.app.service.MimiWireRuntime
+import com.mimiwire.app.service.MimiWireService
+import java.util.UUID
+
+class MainActivity : ComponentActivity() {
+    private data class CaptureRequest(val id: String, val excludeSelf: Boolean, val mute: Boolean)
+
+    private var pending: CaptureRequest? = null
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) launchProjection() else cancelProjection()
+    }
+    private val projectionConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val capture = pending ?: return@registerForActivityResult
+        val grant = result.data
+        if (result.resultCode != Activity.RESULT_OK || grant == null) {
+            cancelProjection()
+        } else {
+            pending = null
+            if (!MimiWireService.hasPendingRequest(capture.id)) {
+                MimiWireRuntime.error("授权期间服务已重置，请重新点击开始音频共享")
+                return@registerForActivityResult
+            }
+            send(Commands.PROJECTION_GRANTED, bundleOf(Commands.REQUEST to capture.id,
+                Commands.RESULT to result.resultCode, Commands.GRANT to grant,
+                Commands.EXCLUDE_SELF to capture.excludeSelf, Commands.MUTE_PHONE to capture.mute))
+            if (!BuildConfig.DEBUG || intent.getStringExtra(Commands.ACTION) == null) askForNotifications()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        savedInstanceState?.getString(Commands.REQUEST)?.let {
+            pending = CaptureRequest(it, savedInstanceState.getBoolean(Commands.EXCLUDE_SELF, true),
+                savedInstanceState.getBoolean(Commands.MUTE_PHONE))
+        }
+        MimiWireRuntime.readPreferences(this)
+        setContent {
+            MimiWireTheme {
+                MimiWireScreen(
+                    runtime = MimiWireRuntime.state,
+                    onListen = { enabled ->
+                        send(if (enabled) Commands.START_SERVER else Commands.STOP_SERVER)
+                        if (enabled) askForNotifications()
+                    },
+                    onCapture = { enabled ->
+                        val state = MimiWireRuntime.state.value
+                        if (enabled) requestProjection(state.excludeSelf, state.mute)
+                        else {
+                            pending = null
+                            send(Commands.CAPTURE_STOP)
+                        }
+                    },
+                    onMute = { enabled ->
+                        MimiWireRuntime.setMute(this, enabled)
+                        send(Commands.SETTINGS_CHANGED)
+                    },
+                    onTone = { enabled ->
+                        send(if (enabled) Commands.TONE_START else Commands.TONE_STOP)
+                        if (enabled) askForNotifications()
+                    },
+                    onDiagnostic = { enabled ->
+                        MimiWireRuntime.state.value = MimiWireRuntime.state.value.copy(excludeSelf = !enabled)
+                    },
+                    onQr = ::armQr,
+                    onForgetPeers = { send(Commands.FORGET_PEERS) },
+                )
+            }
+        }
+        if (savedInstanceState == null) handleAdb(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAdb(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        pending?.let {
+            outState.putString(Commands.REQUEST, it.id)
+            outState.putBoolean(Commands.EXCLUDE_SELF, it.excludeSelf)
+            outState.putBoolean(Commands.MUTE_PHONE, it.mute)
+        }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun handleAdb(intent: Intent) {
+        if (!BuildConfig.DEBUG) return
+        val action = intent.getStringExtra(Commands.ACTION) ?: return
+        if (action == Commands.AUTO_SAS || action !in Commands.adb) return
+        if (!MimiWireRuntime.consumeDebugToken(intent.getStringExtra(Commands.DEBUG_TOKEN))) return
+        when {
+            action == Commands.CAPTURE_START && intent.getStringExtra(Commands.SOURCE) != Commands.SYNTHETIC_TONE ->
+                requestProjection(intent.getBooleanExtra(Commands.EXCLUDE_SELF, true),
+                    intent.getBooleanExtra(Commands.MUTE_PHONE, MimiWireRuntime.state.value.mute))
+            action == Commands.CAPTURE_STOP || action == Commands.STOP_SERVER -> {
+                pending = null
+                send(action, intent.extras)
+            }
+            else -> send(action, intent.extras)
+        }
+    }
+
+    private fun requestProjection(excludeSelf: Boolean, mute: Boolean) {
+        if (pending != null) return
+        val capture = CaptureRequest(UUID.randomUUID().toString(), excludeSelf, mute)
+        pending = capture
+        if (!send(Commands.CAPTURE_WAITING, bundleOf(Commands.REQUEST to capture.id))) {
+            pending = null
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            launchProjection()
+        else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun launchProjection() {
+        if (pending == null) return
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        projectionConsent.launch(manager.createScreenCaptureIntent())
+    }
+
+    private fun cancelProjection() {
+        val capture = pending ?: return
+        pending = null
+        send(Commands.CAPTURE_CANCELLED, bundleOf(Commands.REQUEST to capture.id))
+    }
+
+    private fun askForNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || pending != null ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("mimiwire_settings", MODE_PRIVATE)
+        if (prefs.getBoolean("asked_notifications", false)) return
+        prefs.edit().putBoolean("asked_notifications", true).apply()
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun armQr(@Suppress("UNUSED_PARAMETER") text: String): Boolean {
+        // First-use QR pairing is deferred to Phase 2 (mutual-authentication v2 handshake).
+        return false
+    }
+
+    private fun send(action: String, extras: Bundle? = null): Boolean {
+        val started = MimiWireService.dispatch(this, action, extras)
+        if (!started) MimiWireRuntime.error("无法启动音频共享服务")
+        return started
+    }
+}
