@@ -10,6 +10,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
@@ -17,8 +19,11 @@ import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.spec.ECPrivateKeySpec
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.AEADBadTagException
 
 class ProtocolCryptoTest {
@@ -34,7 +39,8 @@ class ProtocolCryptoTest {
 
     @Test
     fun allThreeHandshakeModesMatchTheFrozenTranscriptAndKeySchedule() {
-        assertEquals(1, root.int("format_version"))
+        assertEquals(2, root.int("format_version"))
+        assertEquals(2, handshake.int("protocol_version"))
         assertEquals(setOf(0, 1, 2), modes.keys)
         val clientEph = handshake.bytes("client_eph_pub_hex")
         val serverEph = handshake.bytes("server_eph_pub_hex")
@@ -51,9 +57,15 @@ class ProtocolCryptoTest {
         assertEquals(0, secret.u8(0))
         assertEquals(handshake.string("qr_fingerprint_b64"), ProtocolCrypto.fingerprint(clientId))
         for ((mode, vector) in modes) {
-            val transcript = ProtocolCrypto.transcript(mode, vector.bytes("client_nonce_hex"), clientEph, clientId,
-                vector.bytes("server_nonce_hex"), serverEph, serverId, vector.bytes("qr_token_hex"))
-            assertEquals(if (mode == 1) 363 else 347, transcript.size)
+            val transport = vector.int("transport_mode")
+            val port = vector.int("server_udp_port")
+            val clientNonce = vector.bytes("client_nonce_hex")
+            val serverNonce = vector.bytes("server_nonce_hex")
+            val commitment = ProtocolCrypto.clientCommit(mode, transport, clientNonce, clientEph, clientId)
+            assertArrayEquals(vector.bytes("client_commit_hex"), commitment)
+            val transcript = ProtocolCrypto.transcript(mode, transport, port, clientNonce, clientEph, clientId,
+                serverNonce, serverEph, serverId, vector.bytes("qr_secret_hex"))
+            assertEquals(if (mode == 1) 382 else 350, transcript.size)
             assertArrayEquals(vector.bytes("transcript_hex"), transcript)
             val hash = ProtocolCrypto.sha256(transcript)
             assertArrayEquals(vector.bytes("transcript_hash_hex"), hash)
@@ -75,6 +87,23 @@ class ProtocolCryptoTest {
             if (mode == 2) {
                 assertArrayEquals(vector.bytes("sas_digest_hex"), ProtocolCrypto.sasDigest(hash))
                 assertEquals(vector.string("sas_code"), ProtocolCrypto.sas(hash))
+            }
+            val flights = listOf(
+                byteArrayOf(1, 2, mode.toByte(), transport.toByte()) + commitment,
+                byteArrayOf(2, 0) + serverNonce + serverEph + serverId + ByteArray(2).apply { put16(0, port) },
+                byteArrayOf(3) + clientNonce + clientEph + clientId,
+                byteArrayOf(4, 0) + vector.bytes("server_signature_hex"),
+                byteArrayOf(5, 0) + vector.bytes("client_signature_hex"),
+                byteArrayOf(6, 0),
+            )
+            val framed = vector.getAsJsonArray("messages_framed_hex")
+            assertEquals(6, framed.size())
+            for ((index, flight) in flights.withIndex()) {
+                val expected = hex(framed[index].asString)
+                val output = ByteArrayOutputStream()
+                HandshakeServer.writeMessage(output, flight)
+                assertArrayEquals(expected, output.toByteArray())
+                assertArrayEquals(flight, HandshakeServer.readMessage(ByteArrayInputStream(expected), flight.size))
             }
         }
         assertThrows(IllegalArgumentException::class.java) {
@@ -221,29 +250,119 @@ class ProtocolCryptoTest {
     }
 
     @Test(timeout = 15_000)
-    fun fourMessageServerSupportsSasResumeAndOneTimeQr() {
+    fun sixMessageServerSupportsSasResumeAndOneTimeQr() {
         val store = MemoryStore()
         val qr = QrPairing()
         val peer = ProtocolCrypto.generateKey()
         val fingerprint = ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(peer.public))
-        val token = ByteArray(16) { it.toByte() }
-        assertNull(exchange(store, qr, peer, mode = 0, error = 1))
+        val secret = ByteArray(32) { it.toByte() }
+        assertNull(exchange(store, qr, peer, mode = 0, authError = 1))
+        assertNull(exchange(store, qr, peer, mode = 2, allowSas = false))
         assertNull(exchange(store, qr, peer, mode = 2, acceptSas = false))
         assertFalse(store.isPaired(fingerprint))
         assertNotNull(exchange(store, qr, peer, mode = 2))
         assertTrue(store.isPaired(fingerprint))
+        assertNull(exchange(store, qr, peer, mode = 0, badSignature = true))
         assertNotNull(exchange(store, qr, peer, mode = 0))
         store.forgetPeers()
-        qr.arm(fingerprint, Base64.getEncoder().encodeToString(token))
-        assertNull(exchange(store, qr, peer, mode = 1, token = ByteArray(16), error = 2))
-        assertNotNull(exchange(store, qr, peer, mode = 1, token = token))
+        assertTrue(qr.armJson(qrJson(fingerprint, secret)))
+        assertNull(exchange(store, qr, peer, mode = 1, qrSecret = ByteArray(32), wrongQrSecret = true))
+        assertFalse(store.isPaired(fingerprint))
+        assertNotNull(exchange(store, qr, peer, mode = 1, qrSecret = secret))
         assertTrue(store.isPaired(fingerprint))
-        assertNull(exchange(store, qr, peer, mode = 1, token = token, error = 2))
+        assertNull(exchange(store, qr, peer, mode = 1, qrSecret = secret, authError = 2))
+    }
+
+    @Test(timeout = 15_000)
+    fun qrExpiryAndReplacementRejectBeforePinAndReady() {
+        val now = AtomicLong()
+        val store = MemoryStore()
+        val qr = QrPairing(now::get)
+        val peer = ProtocolCrypto.generateKey()
+        val fingerprint = ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(peer.public))
+        val secret = ByteArray(32) { 42 }
+        try {
+            assertTrue(qr.armJson(qrJson(fingerprint, secret)))
+            assertNull(exchange(store, qr, peer, 1, qrSecret = secret, qrExpired = true,
+                beforeFinish = { now.addAndGet(TimeUnit.SECONDS.toNanos(120)) }))
+            assertFalse(store.isPaired(fingerprint))
+            assertTrue(qr.armJson(qrJson(fingerprint, secret)))
+            val replacement = ByteArray(32) { 17 }
+            assertNull(exchange(store, qr, peer, 1, qrSecret = secret, qrExpired = true,
+                beforeFinish = { assertTrue(qr.armJson(qrJson(fingerprint, replacement))) }))
+            assertFalse(store.isPaired(fingerprint))
+            assertNotNull(exchange(store, qr, peer, 1, qrSecret = replacement))
+        } finally {
+            qr.clear()
+        }
+    }
+
+    @Test
+    fun strictQrRejectsMalformedOffersAndKeepsOneCurrentOfferPerFingerprint() {
+        val qr = QrPairing()
+        val fingerprint = handshake.string("qr_fingerprint_b64")
+        val secret = ByteArray(32) { it.toByte() }
+        val json = qrJson(fingerprint, secret)
+        val badOffers = listOf(
+            json.replace("\"v\":2", "\"v\":1"),
+            json.replace("\"v\":2", "\"v\":2,\"v\":2"),
+            json.replace("\"v\":2", "\"v\":\"2\""),
+            json.replace("\"v\":2", "\"v\":2.0"),
+            json.replace("\"port\":49160", "\"port\":65536"),
+            json.replace("\"port\":49160", "\"port\":\"49160\""),
+            json.replace("\"127.0.0.1\"", "127"),
+            json.replace(fingerprint, fingerprint.dropLast(1)),
+            json.replace(UUID(0, 1).toString(), "1-1-1-1-1"),
+            json.trimEnd('}') + ",}",
+            "$json {}",
+            qrJson(fingerprint, ByteArray(31)),
+        )
+        try {
+            assertTrue(qr.armJson(json))
+            for (bad in badOffers) assertFalse(qr.armJson(bad))
+            val copy = ByteArray(32)
+            val old = checkNotNull(qr.match(fingerprint, copy))
+            assertArrayEquals(secret, copy)
+            val other = ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(ProtocolCrypto.generateKey().public))
+            assertTrue(qr.armJson(qrJson(other, secret)))
+            assertTrue(qr.armJson(qrJson(fingerprint, ByteArray(32) { 7 })))
+            assertArrayEquals(ByteArray(32), old.secret)
+            assertFalse(qr.consume(old) { error("Replaced offers cannot pin") })
+            val valid = checkNotNull(qr.match(other, copy))
+            assertTrue(qr.consume(valid) {})
+            assertArrayEquals(ByteArray(32), valid.secret)
+            assertNull(qr.match(other, copy))
+            assertNotNull(qr.match(fingerprint, copy))
+        } finally {
+            qr.clear()
+        }
+    }
+
+    @Test
+    fun commitmentMismatchAndLegacyVersionProduceGoldenErrors() {
+        val store = MemoryStore()
+        val server = HandshakeServer(store, QrPairing(), 49161,
+            onSas = { error("SAS must follow a valid opening") }, authorizeSas = { true })
+        val mismatch = handshake.getAsJsonObject("commit_mismatch")
+        val commit = hex(modes.getValue(mismatch.int("pairing_mode")).getAsJsonArray("messages_framed_hex")[0].asString)
+        val output = ByteArrayOutputStream()
+        assertNull(server.run(ByteArrayInputStream(commit + mismatch.bytes("reveal_framed_hex")), output, {}))
+        val reply = ByteArrayInputStream(output.toByteArray())
+        assertEquals(2, HandshakeServer.readMessage(reply, 166).u8(0))
+        assertArrayEquals(mismatch.bytes("response_framed_hex"), reply.readBytes())
+        for (version in listOf(1, 99)) {
+            output.reset()
+            // The legacy discriminator must be read before the v2-only size check or the rest of the body.
+            assertNull(server.run(ByteArrayInputStream(byteArrayOf(166.toByte(), 0, 1, version.toByte())), output, {}))
+            assertArrayEquals(byteArrayOf(2, 0, 2, 3), output.toByteArray())
+        }
     }
 
     private fun exchange(
         store: MemoryStore, qr: QrPairing, identity: java.security.KeyPair, mode: Int,
-        token: ByteArray = ByteArray(0), acceptSas: Boolean = true, error: Int? = null,
+        qrSecret: ByteArray = ByteArray(0), acceptSas: Boolean = true, authError: Int? = null,
+        allowSas: Boolean = true, wrongQrSecret: Boolean = false, badSignature: Boolean = false,
+        qrExpired: Boolean = false, beforeFinish: () -> Unit = {},
     ): HandshakeResult? {
         val pool = Executors.newSingleThreadExecutor()
         try {
@@ -251,8 +370,8 @@ class ProtocolCryptoTest {
                 PipedInputStream(4096).use { serverInput ->
                     PipedOutputStream(serverInput).use { clientOutput ->
                         PipedOutputStream(clientInput).use { serverOutput ->
-                            val server = HandshakeServer(store, qr, 49161,
-                                { challenge -> challenge?.resolve(acceptSas) })
+                            val sas = AtomicReference<SasChallenge?>()
+                            val server = HandshakeServer(store, qr, 49161, sas::set, authorizeSas = { allowSas })
                             val done = pool.submit<HandshakeResult?> { server.run(serverInput, serverOutput, {}) }
                             val ephemeral = ProtocolCrypto.generateKey()
                             val nonce = ByteArray(32) { (it + 1).toByte() }
@@ -260,35 +379,68 @@ class ProtocolCryptoTest {
                             val id = ProtocolCrypto.exportPoint(identity.public)
                             val transport = if (mode == 1) 1 else 0
                             HandshakeServer.writeMessage(clientOutput,
-                                byteArrayOf(1, 1, mode.toByte(), transport.toByte()) + nonce + eph + id + token)
-                            val hello = HandshakeServer.readMessage(clientInput)
-                            if (error != null) {
-                                assertArrayEquals(byteArrayOf(2, error.toByte()), hello)
+                                byteArrayOf(1, 2, mode.toByte(), transport.toByte()) +
+                                    ProtocolCrypto.clientCommit(mode, transport, nonce, eph, id))
+                            val hello = HandshakeServer.readMessage(clientInput, 2, 166)
+                            if (mode == 2 && !allowSas) {
+                                assertArrayEquals(byteArrayOf(2, 4), hello)
                                 return done.get(5, TimeUnit.SECONDS)
                             }
-                            assertEquals(230, hello.size)
+                            assertEquals(166, hello.size)
                             assertEquals(2, hello.u8(0))
                             assertEquals(0, hello.u8(1))
-                            assertEquals(if (transport == 0) 0 else 49161, hello.le16(228))
+                            assertEquals(if (transport == 0) 0 else 49161, hello.le16(164))
                             val serverEphemeral = hello.copyOfRange(34, 99)
                             val serverIdentity = hello.copyOfRange(99, 164)
                             assertArrayEquals(ProtocolCrypto.exportPoint(store.identity.keys.public), serverIdentity)
-                            val hash = ProtocolCrypto.sha256(ProtocolCrypto.transcript(mode, nonce, eph, id,
-                                hello.copyOfRange(2, 34), serverEphemeral, serverIdentity, token))
-                            assertTrue(ProtocolCrypto.verify(ProtocolCrypto.importPoint(serverIdentity), true, hash,
-                                hello.copyOfRange(164, 228)))
+                            HandshakeServer.writeMessage(clientOutput, byteArrayOf(3) + nonce + eph + id)
+                            val auth = HandshakeServer.readMessage(clientInput, 2, 66)
+                            if (authError != null) {
+                                assertArrayEquals(byteArrayOf(4, authError.toByte()), auth)
+                                return done.get(5, TimeUnit.SECONDS)
+                            }
+                            assertEquals(66, auth.size)
+                            assertEquals(4, auth.u8(0))
+                            assertEquals(0, auth.u8(1))
+                            val hash = ProtocolCrypto.sha256(ProtocolCrypto.transcript(mode, transport, hello.le16(164),
+                                nonce, eph, id, hello.copyOfRange(2, 34), serverEphemeral, serverIdentity, qrSecret))
+                            assertEquals(!wrongQrSecret, ProtocolCrypto.verify(ProtocolCrypto.importPoint(serverIdentity),
+                                true, hash, auth.copyOfRange(2, 66)))
+                            if (wrongQrSecret) {
+                                HandshakeServer.writeMessage(clientOutput, byteArrayOf(5, 2))
+                                assertNull(done.get(5, TimeUnit.SECONDS))
+                                assertEquals(0, clientInput.available())
+                                return null
+                            }
+                            val challenge = sas.get()
+                            if (mode == 2) {
+                                assertNotNull(challenge)
+                                assertEquals(ProtocolCrypto.sas(hash), challenge!!.code)
+                            } else assertNull(challenge)
+                            beforeFinish()
                             val signature = ProtocolCrypto.sign(identity.private, false, hash)
-                            HandshakeServer.writeMessage(clientOutput, byteArrayOf(3, 0) + signature)
-                            val ready = HandshakeServer.readMessage(clientInput)
-                            assertArrayEquals(byteArrayOf(4, if (acceptSas) 0 else 2), ready)
+                            if (badSignature) signature.fill(0)
+                            HandshakeServer.writeMessage(clientOutput, byteArrayOf(5, 0) + signature)
+                            challenge?.resolve(acceptSas)
+                            val ready = HandshakeServer.readMessage(clientInput, 2)
+                            val status: Byte = when {
+                                badSignature -> 1
+                                !acceptSas -> 2
+                                qrExpired -> 3
+                                else -> 0
+                            }
+                            assertArrayEquals(byteArrayOf(6, status), ready)
                             val result = done.get(5, TimeUnit.SECONDS)
-                            if (acceptSas) {
+                            if (status == 0.toByte()) {
                                 val keys = ProtocolCrypto.derive(ProtocolCrypto.sharedSecret(ephemeral.private,
                                     ProtocolCrypto.importPoint(serverEphemeral)), hash)
                                 assertArrayEquals(keys.pcToPhone.key, result!!.keys.pcToPhone.key)
+                                assertArrayEquals(keys.pcToPhone.salt, result.keys.pcToPhone.salt)
+                                assertArrayEquals(keys.phoneToPc.key, result.keys.phoneToPc.key)
                                 assertArrayEquals(keys.phoneToPc.salt, result.keys.phoneToPc.salt)
                                 assertEquals(TransportMode.entries[transport], result.mode)
-                            }
+                            } else assertNull(result)
+                            assertNull(sas.get())
                             return result
                         }
                     }
@@ -298,6 +450,15 @@ class ProtocolCryptoTest {
             pool.shutdownNow()
         }
     }
+
+    private fun qrJson(fingerprint: String, secret: ByteArray) = JsonObject().apply {
+        addProperty("v", 2)
+        addProperty("id", UUID(0, 1).toString())
+        addProperty("pub_fp_sha256_b64", fingerprint)
+        addProperty("qr_secret_b64", Base64.getEncoder().encodeToString(secret))
+        add("ips", com.google.gson.JsonArray().apply { add("127.0.0.1") })
+        addProperty("port", 49160)
+    }.toString()
 
     private class MemoryStore : IdentityStore {
         override val identity = DeviceIdentity("test-phone", ProtocolCrypto.generateKey())

@@ -1,6 +1,5 @@
-using System.Security.Cryptography;
-using System.Text.Json;
 using MimiWire.Core.Audio;
+using MimiWire.Core.Config;
 using MimiWire.Core.Native;
 using MimiWire.Core.Protocol;
 using MimiWire.Core.Telemetry;
@@ -14,6 +13,10 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     private readonly IdentityStore _identity;
     private readonly CoreReceiver _receiver;
     private readonly AudioOutputPump _pump;
+    private readonly CoreReceiver _micReceiver;
+    private readonly AudioOutputPump _micPump;
+    private readonly SettingsStore _settingsStore;
+    private AudioSettings _audioSettings;
     private readonly JsonlTelemetryWriter _telemetry;
     private readonly bool _silentSink;
     private SessionSnapshot _snapshot = new();
@@ -23,26 +26,37 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     private CancellationTokenSource? _connection;
     private TaskCompletionSource<bool>? _sas;
     private string? _locator;
-    private byte[]? _qrToken;
     private bool _disposed;
 
     private sealed record Target(string Locator, TransportKind Kind, Func<CancellationToken, Task<MediaTransport>> Open);
     private readonly record struct Inbound(DecodedFrame Frame, FrameLink Link, ulong ArrivalUs);
 
     public MimiWireClientSession(string? identityPath = null, string? telemetryPath = null, bool silentSink = false)
+        : this(identityPath, telemetryPath, silentSink, settingsPath: null, ephemeralIdentity: false)
+    { }
+
+    public MimiWireClientSession(string? identityPath, string? telemetryPath, bool silentSink, string? settingsPath,
+        bool ephemeralIdentity = false)
     {
-        _identity = new IdentityStore(identityPath);
-        _receiver = new CoreReceiver(MwReceiverConfig.Balanced);
+        _identity = new IdentityStore(ephemeralIdentity ? null : identityPath, ephemeral: ephemeralIdentity);
+        _settingsStore = new SettingsStore(settingsPath, ephemeral: ephemeralIdentity || (settingsPath is null && identityPath is not null));
+        _audioSettings = _settingsStore.Load();
+        _snapshot = _snapshot with { ActivePresetId = _audioSettings.ActivePreset };
+        var receiverConfig = AudioPresets.Receiver(_audioSettings);
+        _receiver = new CoreReceiver(receiverConfig);
         _pump = new AudioOutputPump(_receiver);
         _silentSink = silentSink;
         try
         {
+            _micReceiver = new CoreReceiver(receiverConfig);
+            _micPump = new AudioOutputPump(_micReceiver);
             _telemetry = new JsonlTelemetryWriter(telemetryPath ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "logs",
                 $"pc-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.jsonl"));
         }
         catch
         {
+            _micReceiver?.Dispose();
             _receiver.Dispose();
             throw;
         }
@@ -55,9 +69,15 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         lock (_sync)
         {
             var peaks = _pump.Peaks;
+            var micPeaks = _micPump.Peaks;
             var endpoint = Volatile.Read(ref _endpoint);
+            var micEndpoint = Volatile.Read(ref _micEndpoint);
+            var capture = _pcSender?.Capture;
             return _snapshot with { PeakL = peaks.Left, PeakR = peaks.Right,
-                OutputEndpointState = endpoint.State, ActiveOutputEndpoint = endpoint.Endpoint };
+                OutputEndpointState = endpoint.State, ActiveOutputEndpoint = endpoint.Endpoint,
+                PcPeakL = capture?.PeakL ?? 0, PcPeakR = capture?.PeakR ?? 0,
+                MicPeakL = micPeaks.Left, MicPeakR = micPeaks.Right,
+                MicOutputEndpointState = micEndpoint.State, ActiveMicEndpoint = micEndpoint.Endpoint };
         }
     }
 
@@ -91,28 +111,43 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     public Task ConnectAdbAsync(string serial, bool autoAcceptSas, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(serial);
-        return ConnectAsync(new Target($"adb:{serial}", TransportKind.UsbAdb,
+        return ConnectAsync(new Target(FormatLocator(TransportKind.UsbAdb, serial, 49160), TransportKind.UsbAdb,
             async token => await AdbForwardTransport.ConnectAsync(serial, token).ConfigureAwait(false)), autoAcceptSas, null, ct);
     }
+
+    private static string FormatLocator(TransportKind kind, string address, int port) => kind switch
+    {
+        TransportKind.UsbAdb => $"adb:{address}",
+        TransportKind.LanUdp => $"lan:{address.ToLowerInvariant()}:{port}",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
 
     private static Target LanTarget(string host, int port)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(host);
         ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
-        return new Target($"lan:{host.ToLowerInvariant()}:{port}", TransportKind.LanUdp,
+        return new Target(FormatLocator(TransportKind.LanUdp, host, port), TransportKind.LanUdp,
             async token => await LanSplitTransport.ConnectAsync(host, port, token).ConfigureAwait(false));
     }
 
-    public string CreateLanQrOffer(IEnumerable<string> ips, int port = 49160) =>
-        throw new NotSupportedException("QR pairing is deferred to Phase 2 (mutual-authentication v2 handshake). Use SAS pairing in v0.1.");
+    public bool HasSavedPairing(TransportKind kind, string address, int port = 49160)
+    {
+        if (string.IsNullOrWhiteSpace(address) || port is < 1 or > 65535)
+            return false;
+        lock (_sync)
+        {
+            if (_disposed) return false;
+        }
+        try { return _identity.PinFor(FormatLocator(kind, address.Trim(), port)) is not null; }
+        catch { return false; }
+    }
 
-    public Task ConnectLanQrAsync(string host, int port, CancellationToken ct) =>
-        throw new NotSupportedException("QR pairing is deferred to Phase 2 (mutual-authentication v2 handshake). Use SAS pairing in v0.1.");
-
-    private async Task ConnectAsync(Target target, bool autoAcceptSas, byte[]? qrToken, CancellationToken ct)
+    private async Task ConnectAsync(Target target, bool autoAcceptSas, QrAttempt? qr, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (autoAcceptSas && !_identity.IsEphemeral)
+            throw new InvalidOperationException("Automatic SAS acceptance requires an in-memory ephemeral test session.");
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task run;
         lock (_sync)
@@ -124,12 +159,17 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _connection = new CancellationTokenSource();
             CancellationToken lifetime = _connection.Token;
             _locator = target.Locator;
-            _run = run = Task.Run(() => SuperviseAsync(target, autoAcceptSas, qrToken, ready, lifetime));
+            _run = run = Task.Run(() => SuperviseAsync(target, autoAcceptSas, qr, ready, lifetime));
         }
         try { await ready.Task.WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             await DisconnectAsync(run).ConfigureAwait(false);
+            throw;
+        }
+        catch
+        {
+            await run.ConfigureAwait(false);
             throw;
         }
     }
@@ -203,7 +243,21 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         Publish(s => s with { PairingState = PairingState.Revoked, StatusMessage = "Pairing revoked" });
     }
 
-    private async Task SuperviseAsync(Target target, bool autoAcceptSas, byte[]? qrToken,
+    public async Task RevokePairingAsync(TransportKind kind, string address, int port = 49160)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(address);
+        ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
+        string targetLocator = FormatLocator(kind, address.Trim(), port);
+        bool matchesActive;
+        lock (_sync) matchesActive = string.Equals(_locator, targetLocator, StringComparison.OrdinalIgnoreCase);
+        if (matchesActive)
+            await DisconnectAsync().ConfigureAwait(false);
+        _identity.Revoke(targetLocator);
+        Publish(s => s with { PairingState = PairingState.Revoked, StatusMessage = "Pairing revoked" });
+    }
+
+    private async Task SuperviseAsync(Target target, bool autoAcceptSas, QrAttempt? qr,
         TaskCompletionSource ready, CancellationToken ct)
     {
         Exception? failure = null;
@@ -230,7 +284,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             int[] delays = [500, 1000, 2000, 4000, 5000];
             while (true)
             {
-                byte[]? attemptQr = firstAttempt ? qrToken : null;
+                QrAttempt? attemptQr = firstAttempt ? qr : null;
                 firstAttempt = false;
                 try
                 {
@@ -308,6 +362,9 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _telemetry.Transition("capture_auth", previous.PeerCaptureState, s.PeerCaptureState, s.StatusMessage);
             _telemetry.Transition("stream_flow", previous.PhoneMedia, s.PhoneMedia, s.StatusMessage);
             _telemetry.Transition("output_endpoint", previous.OutputEndpointState, s.OutputEndpointState, s.StatusMessage);
+            _telemetry.Transition("pc_system_flow", previous.PcSystem, s.PcSystem, s.StatusMessage);
+            _telemetry.Transition("phone_mic_flow", previous.PhoneMic, s.PhoneMic, s.StatusMessage);
+            _telemetry.Transition("mic_auth", previous.PeerMicAuthState, s.PeerMicAuthState, s.StatusMessage);
         }
     }
 
@@ -317,13 +374,14 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            ClearQrOffer();
         }
         await DisconnectAsync().ConfigureAwait(false);
         _renderer?.Dispose();
+        _micRenderer?.Dispose();
+        _micReceiver.Dispose();
         _receiver.Dispose();
         _connection?.Dispose();
-        if (Interlocked.Exchange(ref _qrToken, null) is { } token)
-            CryptographicOperations.ZeroMemory(token);
         lock (_sync) _telemetry.Dispose();
     }
 }

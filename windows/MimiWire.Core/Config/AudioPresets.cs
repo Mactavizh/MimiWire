@@ -1,0 +1,124 @@
+using System.Collections.ObjectModel;
+using System.Text.Json.Serialization;
+using MimiWire.Core.Native;
+using MimiWire.Core.Protocol;
+using MimiWire.Core.Transport;
+
+namespace MimiWire.Core.Config;
+
+public sealed record AudioPreset(string Label, string Codec, string? OpusApp, int? FrameMsLan, int? FrameMsUsb,
+    int? FrameMsBt, int? BitrateKbps, int RedDepthUdp, string BufferMode, int TargetBufMs, int MaxBufMs,
+    bool? Dtx, IReadOnlyList<string>? AllowedTransports = null);
+
+public sealed record CustomAudioProfile(string Codec = "opus", string OpusApp = "audio", int FrameMs = 10,
+    int BitrateKbps = 160, int RedDepthUdp = 1, string BufferMode = "adaptive", int TargetBufMs = 40,
+    int MaxBufMs = 120, float GainDb = 0, bool LimiterEnabled = true);
+
+public sealed record AudioSettings
+{
+    [JsonPropertyName("v")]
+    public int Version { get; init; } = 1;
+    public string ActivePreset { get; init; } = "balanced";
+    public IReadOnlyDictionary<string, AudioPreset> Presets => AudioPresets.All;
+    public CustomAudioProfile Custom { get; init; } = new();
+}
+
+public sealed record AudioStreamConfig(string Codec, int FrameMs, int BitrateKbps, int RedDepth, string Mode,
+    byte ConfigEpoch = 0)
+{
+    internal FrameType FrameType => Codec == "opus" ? FrameType.AudioOpus : FrameType.AudioPcm16;
+
+    internal bool Supports(TransportKind link) =>
+        (Mode is "audio" or "lowdelay") && (FrameMs is 5 or 10 or 20) &&
+        (Codec == "opus" && BitrateKbps is >= 32 and <= 510 &&
+            RedDepth >= 0 && RedDepth <= (link == TransportKind.LanUdp ? 2 : 0) ||
+         Codec == "pcm16" && RedDepth == 0 && BitrateKbps > 0 && link != TransportKind.BtRfcomm &&
+            (link != TransportKind.LanUdp || FrameMs == 5));
+
+    internal MwEncoderConfig ToEncoder() => new(Codec == "opus" ? MwCodec.Opus : MwCodec.Pcm16,
+        Mode == "audio" ? MwOpusApp.Audio : MwOpusApp.LowDelay, (ushort)FrameMs,
+        Codec == "opus" ? (uint)BitrateKbps * 1000 : 160_000, (byte)RedDepth, 2, ConfigEpoch);
+
+    internal object Control(string op, int id) => op switch
+    {
+        "stream_start" => new { v = 1, op, stream_id = id, cfg_epoch = ConfigEpoch, codec = Codec,
+            sample_rate = 48000, channels = 2, frame_ms = FrameMs, bitrate_kbps = BitrateKbps, red_depth = RedDepth,
+            mode = Mode },
+        "config_ack" => new { v = 1, op, stream_id = id, cfg_epoch = ConfigEpoch, codec = Codec,
+            frame_ms = FrameMs, bitrate_kbps = BitrateKbps, red_depth = RedDepth, mode = Mode },
+        _ => new { v = 1, op, stream_id = id, codec = Codec, frame_ms = FrameMs,
+            bitrate_kbps = BitrateKbps, red_depth = RedDepth, mode = Mode }
+    };
+}
+
+public static class AudioPresets
+{
+    public static IReadOnlyDictionary<string, AudioPreset> All { get; } =
+        new ReadOnlyDictionary<string, AudioPreset>(new Dictionary<string, AudioPreset>
+        {
+            ["ultra_low_latency"] = new("超低延迟（游戏/语音）", "opus", "restricted_lowdelay",
+                10, 5, 20, 112, 1, "adaptive", 20, 60, false),
+            ["balanced"] = new("均衡推荐（视频/日常）", "opus", "audio",
+                10, 10, 20, 160, 1, "adaptive", 40, 120, false),
+            ["hi_fi"] = new("高保真音乐", "opus", "audio",
+                20, 20, 20, 320, 1, "adaptive", 60, 160, false),
+            ["uncompressed_pcm"] = new("未压缩 PCM（有线/强 Wi-Fi）", "pcm16", null,
+                5, 5, null, null, 0, "adaptive", 30, 80, null,
+                Array.AsReadOnly(new[] { "usb_adb", "usb_rndis", "lan_udp" })),
+            ["bt_stable"] = new("蓝牙抗卡顿", "opus", "audio",
+                null, null, 20, 112, 0, "adaptive", 100, 240, false)
+        });
+
+    public static AudioStreamConfig Resolve(AudioSettings settings, TransportKind transport)
+    {
+        Validate(settings);
+        var profile = settings.Custom;
+        if (settings.ActivePreset != "custom")
+        {
+            var preset = All[settings.ActivePreset];
+            int? frame = transport switch
+            {
+                TransportKind.LanUdp => preset.FrameMsLan,
+                TransportKind.BtRfcomm => preset.FrameMsBt,
+                _ => preset.FrameMsUsb
+            };
+            profile = new(preset.Codec, preset.OpusApp ?? "audio", frame ?? preset.FrameMsBt ?? 5,
+                preset.BitrateKbps ?? 160, preset.RedDepthUdp);
+        }
+
+        bool pcm = profile.Codec == "pcm16";
+        bool udp = transport == TransportKind.LanUdp;
+        var config = new AudioStreamConfig(profile.Codec, pcm && udp ? 5 : profile.FrameMs,
+            pcm ? 1536 : profile.BitrateKbps, udp && !pcm ? profile.RedDepthUdp : 0,
+            profile.OpusApp == "restricted_lowdelay" ? "lowdelay" : "audio");
+        if (!config.Supports(transport))
+            throw new ArgumentException("The selected audio profile is unsupported on this transport.", nameof(settings));
+        return config;
+    }
+
+    internal static void Validate(AudioSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (settings.Version != 1 || settings.ActivePreset is null ||
+            settings.ActivePreset != "custom" && !All.ContainsKey(settings.ActivePreset))
+            throw new ArgumentException("Unknown settings version or preset.", nameof(settings));
+        if (settings.Custom is not { } custom || custom.Codec is not ("opus" or "pcm16") ||
+            custom.OpusApp is not ("audio" or "restricted_lowdelay") || custom.FrameMs is not (5 or 10 or 20) ||
+            custom.BitrateKbps is < 32 or > 510 || custom.RedDepthUdp is < 0 or > 2 ||
+            custom.BufferMode is not ("adaptive" or "fixed") || custom.TargetBufMs < 1 ||
+            custom.MaxBufMs < custom.TargetBufMs || custom.MaxBufMs > 4000 ||
+            !float.IsFinite(custom.GainDb) || !float.IsFinite(MathF.Pow(10, custom.GainDb / 20)))
+            throw new ArgumentException("Invalid custom audio profile.", nameof(settings));
+    }
+
+    internal static MwReceiverConfig Receiver(AudioSettings settings)
+    {
+        var custom = settings.Custom;
+        AudioPreset? preset = All.GetValueOrDefault(settings.ActivePreset);
+        int target = preset?.TargetBufMs ?? custom.TargetBufMs;
+        bool adaptive = (preset?.BufferMode ?? custom.BufferMode) == "adaptive";
+        return new((ushort)target, (ushort)(adaptive ? Math.Min(target, 20) : target),
+            (ushort)(preset?.MaxBufMs ?? custom.MaxBufMs), (byte)(adaptive ? 1 : 0),
+            preset is null ? custom.GainDb : 0, (byte)(preset is null && !custom.LimiterEnabled ? 0 : 1));
+    }
+}

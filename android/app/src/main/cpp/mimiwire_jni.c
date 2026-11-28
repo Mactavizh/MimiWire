@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <math.h>
 #include <stdint.h>
 #include "mimiwire_core.h"
 
@@ -122,14 +123,26 @@ JNIEXPORT jint JNICALL JNI_METHOD(headerDecode)(
     return MW_OK;
 }
 
-JNIEXPORT jlong JNICALL JNI_METHOD(receiverCreate)(JNIEnv *env, jobject self)
+static int receiver_config(mw_receiver_config_t *config, jint target, jint min, jint max,
+                           jint adaptive, jfloat gain, jint limiter)
+{
+    if (min < 0 || min > target || target > max || max > UINT16_MAX ||
+        (adaptive != 0 && adaptive != 1) || (limiter != 0 && limiter != 1) || !isfinite(gain))
+        return MW_INVALID_ARGUMENT;
+    *config = (mw_receiver_config_t){
+        .target_buf_ms = (uint16_t)target, .min_buf_ms = (uint16_t)min, .max_buf_ms = (uint16_t)max,
+        .adaptive = (uint8_t)adaptive, .gain_db = gain, .limiter_enabled = (uint8_t)limiter
+    };
+    return MW_OK;
+}
+
+JNIEXPORT jlong JNICALL JNI_METHOD(receiverCreate)(
+    JNIEnv *env, jobject self, jint target, jint min, jint max, jint adaptive, jfloat gain, jint limiter)
 {
     (void)env;
     (void)self;
-    const mw_receiver_config_t config = {
-        .target_buf_ms = 40, .min_buf_ms = 20, .max_buf_ms = 120,
-        .adaptive = 1, .gain_db = 0.0f, .limiter_enabled = 1
-    };
+    mw_receiver_config_t config;
+    if (receiver_config(&config, target, min, max, adaptive, gain, limiter) != MW_OK) return 0;
     return (jlong)(uintptr_t)mw_receiver_create(&config);
 }
 
@@ -145,4 +158,72 @@ JNIEXPORT void JNICALL JNI_METHOD(receiverReset)(JNIEnv *env, jobject self, jlon
     (void)env;
     (void)self;
     if (handle) mw_receiver_reset(RECEIVER(handle));
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(receiverUpdateConfig)(
+    JNIEnv *env, jobject self, jlong handle, jint target, jint min, jint max,
+    jint adaptive, jfloat gain, jint limiter)
+{
+    (void)env;
+    (void)self;
+    mw_receiver_config_t config;
+    if (!handle || receiver_config(&config, target, min, max, adaptive, gain, limiter) != MW_OK)
+        return MW_INVALID_ARGUMENT;
+    return mw_receiver_update_config(RECEIVER(handle), &config);
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(receiverPushPacket)(
+    JNIEnv *env, jobject self, jlong handle, jbyteArray header, jbyteArray payload,
+    jint payload_len, jlong arrival_us)
+{
+    (void)self;
+    if (!handle || !header || !payload || payload_len <= 0 || payload_len > 4096 ||
+        (*env)->GetArrayLength(env, header) < 16 || (*env)->GetArrayLength(env, payload) < payload_len)
+        return MW_INVALID_ARGUMENT;
+    uint8_t wire[16];
+    uint8_t bytes[4096];
+    mw_frame_header_t fields;
+    (*env)->GetByteArrayRegion(env, header, 0, 16, (jbyte *)wire);
+    int32_t result = mw_header_decode(wire, &fields);
+    if (result != MW_OK) return result;
+    if (fields.payload_len != payload_len) return MW_INVALID_FRAME;
+    (*env)->GetByteArrayRegion(env, payload, 0, payload_len, (jbyte *)bytes);
+    return mw_receiver_push_packet(RECEIVER(handle), &fields, bytes, (uint32_t)payload_len, (uint64_t)arrival_us);
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(receiverProcess)(JNIEnv *env, jobject self, jlong handle, jlong now_us)
+{
+    (void)env;
+    (void)self;
+    return handle ? mw_receiver_process(RECEIVER(handle), (uint64_t)now_us) : MW_INVALID_ARGUMENT;
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(receiverPullAudio)(
+    JNIEnv *env, jobject self, jlong handle, jfloatArray output, jint frames, jlong render_clock, jlong now_us)
+{
+    (void)self;
+    if (!handle || !output || frames <= 0 || frames > 960 || (*env)->GetArrayLength(env, output) < frames * 2)
+        return MW_INVALID_ARGUMENT;
+    float pcm[960 * 2];
+    int32_t result = mw_receiver_pull_audio(RECEIVER(handle), pcm, (uint32_t)frames,
+        (uint64_t)render_clock, (uint64_t)now_us);
+    if (result == MW_OK) (*env)->SetFloatArrayRegion(env, output, 0, frames * 2, pcm);
+    return result;
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(receiverGetStats)(
+    JNIEnv *env, jobject self, jlong handle, jdoubleArray output)
+{
+    (void)self;
+    if (!handle || !output || (*env)->GetArrayLength(env, output) < 14) return MW_INVALID_ARGUMENT;
+    mw_receiver_stats_t stats;
+    mw_receiver_get_stats(RECEIVER(handle), &stats);
+    const jdouble values[14] = {
+        stats.target_buf_ms, stats.actual_buf_ms, stats.jitter_ms, stats.drift_ppm, stats.resample_ratio,
+        (jdouble)stats.rx_packets, (jdouble)stats.rx_late_packets, (jdouble)stats.rx_lost_packets,
+        (jdouble)stats.red_recovered, (jdouble)stats.plc_frames, (jdouble)stats.underruns,
+        (jdouble)stats.overruns, stats.peak_l, stats.peak_r
+    };
+    (*env)->SetDoubleArrayRegion(env, output, 0, 14, values);
+    return MW_OK;
 }

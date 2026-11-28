@@ -1,6 +1,7 @@
 # 02 — Wire Protocol, Framing & Security Contract
 
-> Status: **FROZEN (v1.0)** · Owner: **Antigravity Architect (Gemini)** · Golden Vector Auditor: **GPT-6.2-Astra**  
+> Status: **FROZEN (handshake v2.0, encrypted framing v1)** · Owner: **Antigravity Architect (Gemini)** · Golden Vector Auditor: **GPT-6.2-Astra**
+>
 > Media fields and the stream length prefix are little-endian (LE). Section 3 gives the byte order for cryptographic values.
 
 ## 1. Stream IDs
@@ -53,17 +54,26 @@ These stream rules also cover the LAN TCP control socket. The prefix excludes it
 
 ## 3. Cryptography, Pairing & Anti-Replay
 - **Key Agreement**: Ephemeral **ECDH P-256** (native `.NET System.Security.Cryptography.ECDiffieHellman` & Android `KeyPairGenerator("EC")`) combined with long-term device identity keys (ECDSA P-256 stored locally per paired device).
-- **Canonical handshake**: PC is client, phone is server on every transport. Each supplies a fresh 32-byte nonce and ephemeral P-256 key. Each public key below is a validated, uncompressed SEC1 P-256 point, exactly `04 || X[32 BE] || Y[32 BE]`. Pairing modes are 0 (paired resume), 1 (QR), 2 (SAS). Hash the following concatenation of bytes before encrypted traffic. ASCII literals exclude any terminator. There are no JSON bytes, lengths, padding or signatures in the transcript.
+- **Handshake v2** runs before encrypted framing. PC initiates on every transport. Spec 07 gives exact message layouts, lengths and state transitions. Require version 2 without fallback. Each side generates a fresh 32-byte CSPRNG nonce and ephemeral P-256 key per attempt. Validate every public key as a finite on-curve P-256 point encoded as exactly `04 || X[32 BE] || Y[32 BE]` with canonical field coordinates. ASCII labels have no terminator. Hash raw bytes without extra lengths, padding or JSON.
+- **Wire order** is HS_CLIENT_COMMIT → HS_SERVER_HELLO → HS_CLIENT_REVEAL → HS_SERVER_AUTH → HS_CLIENT_FINISH → HS_SERVER_READY. Each flight has a uint16 LE body-length prefix. An error or rejection ends the exchange.
+- **Client commitment** fixes the PC contribution before the phone chooses its contribution. Msg 1 sends only the version, modes and commitment after its type. Msg 2 fixes the phone contribution and UDP port. Msg 3 opens the commitment. The phone checks it in constant time before applying the pairing policy or signing. Each side processes each flight once in order.
 
   ```text
-  ASCII("MimiWire-v1-Handshake") || u8(1) || u8(pairing_mode)
-  || client_nonce || client_eph_pub || client_id_pub
-  || server_nonce || server_eph_pub || server_id_pub
-  || qr_token  (16 raw bytes in mode 1, zero bytes in modes 0 and 2)
+  client_commit = SHA-256(ASCII("MimiWire-v2-ClientCommit")
+    || u8(2) || u8(pairing_mode) || u8(transport_mode)
+    || client_nonce[32] || client_eph_pub[65] || client_id_pub[65])
+
+  transcript = ASCII("MimiWire-v2-Handshake")
+    || u8(2) || u8(pairing_mode) || u8(transport_mode) || u16_le(server_udp_port)
+    || client_nonce[32] || client_eph_pub[65] || client_id_pub[65]
+    || server_nonce[32] || server_eph_pub[65] || server_id_pub[65]
+    || qr_secret
+  H = SHA-256(transcript)
   ```
 
-  The transcript is 347 bytes in modes 0/2 and 363 bytes in mode 1. Let H = SHA-256(transcript). Each identity signs `ASCII("MimiWire-v1-ClientSig") || H` or `ASCII("MimiWire-v1-ServerSig") || H` according to role, using ECDSA-P256-SHA256 (hash the complete role-prefixed message once). Exchange signatures as 64 raw P1363 bytes, `r[32 BE] || s[32 BE]`. Verify both roles and the selected pairing policy before admitting encrypted frames. Resume requires the pinned peer identity.
-- **Key derivation**: IKM is the 32-byte big-endian X coordinate of raw ephemeral ECDH, retaining leading zeros. Apply HKDF-SHA256 Extract(salt=H, IKM), then one Expand(info=ASCII("MimiWire-v1-Keys"), length=72). Half-open OKM slices are PC→phone key [0,32), salt [32,36), phone→PC key [36,68), salt [68,72).
+  The commitment preimage is 189 bytes. The transcript is 350 bytes in modes 0/2 (empty suffix) and 382 bytes in mode 1 (32 raw secret bytes). The secret belongs only in the transcript. The nonce hides the committed opening, and both signature inputs and the key schedule bind the QR secret through H.
+- **Role signatures** in Msg 4 and Msg 5 use ECDSA-P256-SHA256 over `ASCII("MimiWire-v2-ServerSig") || H` and `ASCII("MimiWire-v2-ClientSig") || H` respectively. Hash the complete role-prefixed message once for ECDSA. Encode signatures as exactly 64 P1363 bytes, `r[32 BE] || s[32 BE]`. Verify with the corresponding validated identity key.
+- **Key derivation** uses the 32-byte big-endian X coordinate of raw ephemeral ECDH as IKM, retaining leading zeros. HKDF-SHA256 Extract(salt=H, IKM), then one Expand(info=ASCII("MimiWire-v2-Keys"), length=72). Half-open OKM slices are PC→phone key [0,32), salt [32,36), phone→PC key [36,68), salt [68,72).
 - **Every reconnect MUST run a fresh ephemeral ECDH handshake** to guarantee zero AES-GCM nonce reuse.
 - **12-Byte AES-256-GCM Nonce** (never transmitted; derived deterministically from header + directional salt):
   ```text
@@ -76,17 +86,20 @@ These stream rules also cover the LAN TCP control socket. The prefix excludes it
 - **AAD**: Exact raw 16-byte binary header (bytes `0..15`).
 - **Sequence ownership**: Under a fresh key the session allocates extended sequence numbers starting at zero per (direction, stream_id), shared by all frame types and transports for that pair. Reserve each number once, including on encode/enqueue failure or expiry. Increment the wrap epoch on FFFFFFFF → 0. Stream restart, encoder recreation and cfg_epoch rollover preserve these counters and replay state. Rekey before issuing a number beyond 0xFFFFFFFFFFFF. A receiver never infers a wrap from a cfg_epoch change.
 - **Anti-replay**: Track a 64-packet bitmap and highest authenticated extended sequence per pair. Initially use wrap epoch zero. Subsequently unwrap to the nearest extended number to the high-water mark using signed modulo-2^32 distance. Reject the ambiguous half-range distance and candidates outside the 48-bit space. Peers require a fresh handshake if the receive gap could reach 2^31 packets. This also selects the previous epoch for late pre-wrap packets. Drop duplicates and packets 64 or more behind the high-water mark. Authenticate with the candidate nonce before advancing the window or setting any bit. Count bad tags in `auth_failures` and old/duplicate drops in `replays_dropped`.
-- **Pairing Modes**:
-  1. **QR**: PC displays JSON `{v:1, id, pub_fp_sha256_b64, token_128bit_b64, ips:[...], port}`. Verify the fingerprint as standard padded Base64(SHA-256(client_id_pub)) over the 65 SEC1 bytes. Bind the scanned one-time token to the signed transcript. PC initiates the connection per spec 03.
-  2. **SAS**: In mode 2 compute D = SHA-256(H || ASCII("MimiWire-v1-SAS")). Read D[0:4] as unsigned big-endian, clear bit 31, reduce modulo 1,000,000 and display exactly six zero-padded ASCII digits. Both users confirm a match before pairing or media flow.
+- **Pairing policies**
+  - `0 PAIRED_RESUME` requires each side to match the peer's identity public key against its local pin and verify the peer's signature.
+  - `1 QR_PAIR` uses the v2 QR in Spec 07. The phone checks the PC fingerprint from the scan. Both sides verify the peer's signature using H computed with their local copy of the one-time, off-wire 256-bit secret. The phone atomically checks expiry, consumes that offer and stores the pairing on acceptance.
+  - `2 SAS_PAIR` computes `D = SHA-256(H || ASCII("MimiWire-v2-SAS"))` and displays `(BE_u32(D[0:4]) & 0x7fffffff) % 1000000` as six zero-padded ASCII digits. The phone displays after verifying the reveal and sends Msg 4 without waiting for user input. The PC displays after verifying Msg 4. Both users must compare all six digits and confirm this attempt.
+  - The phone sends READY only after accepting Msg 5 and satisfying its local policy. After Msg 6 READY, the PC verifies the phone's encrypted session `hello` before persisting a new pin or enabling streams (Spec 07 §3).
 
 ## 4. Control Plane Messages (`stream_id = 0`, JSON)
 Every CTRL_JSON payload is a UTF-8 JSON object with integer `"v": 1` and a string `"op"`. PING and PONG use the binary layouts in §2.
 - `hello`: `{v, op:"hello", device_id, device_name, platform:"win11"|"android", app_ver, capabilities:["opus","pcm16","red","bt_rfcomm","root_capture"]}`
+- `stream_request` (PC → phone) requests start or stop of the phone mic with `{"v":1,"op":"stream_request","stream_id":3,"enabled":true,"mic_processing":"voice"}`. Use a Boolean `enabled` and `"voice"` or `"raw"` for `mic_processing`. The phone reports the effective result through `stream_start` / `stream_state` / `stream_stop`. For a start without Android `RECORD_AUDIO` permission it returns `stream_state` with `state:"waiting_auth", detail:"mic_permission_denied"` and keeps capture stopped.
 - `stream_start`: `{v, op:"stream_start", stream_id, cfg_epoch, codec:"opus"|"pcm16", sample_rate:48000, channels:2, frame_ms:10, bitrate_kbps:160, red_depth:1, mode:"audio"|"lowdelay"}`
 - `stream_stop`: `{v, op:"stream_stop", stream_id, reason:"user_stop"|"auth_revoked"|"lock_screen"|"endpoint_lost"|"error"}`
 - `stream_state`: `{v, op:"stream_state", stream_id, state:"waiting_auth"|"capturing_silent"|"active"|"stopped", detail}`
-- `config_propose` / `config_ack`: Change codec after acknowledgement, increment cfg_epoch modulo 256, and mark the first new audio packet CFG_EPOCH_SYNC. Stereo is fixed in v1. Bind the acknowledged configuration to the stream and reject stale media at playout. Loss of the sync packet cannot undo the acknowledgement. Opus bitrate/frame_ms/mode changes take effect per packet in the same epoch.
+- `config_propose` / `config_ack` apply to active audio streams 1, 2 and 3. Either side may propose a preset or custom configuration by sending its resolved `stream_id, codec, frame_ms, bitrate_kbps, red_depth, mode` with `v:1` and `op:"config_propose"`. The audio sender handles local and remote proposals in one order and validates the full configuration against the codec and link limits. For an unsupported configuration (including PCM16 on `bt_rfcomm` or PCM16 above 5 ms on UDP), the sender keeps the current configuration and reports `error` with the affected `stream_id` and `recoverable:true`. On acceptance, the sender applies the configuration at a packet boundary and emits `config_ack` with the effective fields and `cfg_epoch` before sending the affected media. A sender-originated proposal is acknowledged by the same audio sender. Increment `cfg_epoch` modulo 256 only on codec change and mark the first new packet CFG_EPOCH_SYNC. Bitrate, frame duration, RED depth and mode updates within a codec retain the epoch. Stereo stays fixed. The receiver binds the acknowledged configuration to the stream and discards stale-epoch media at playout. Loss of the sync packet cannot undo an acknowledgement.
 - `telemetry_report`: Periodic peer stats summary.
 - `error`: `{v, op:"error", code, message, recoverable:bool}`
 

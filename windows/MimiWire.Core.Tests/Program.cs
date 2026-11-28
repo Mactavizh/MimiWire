@@ -15,7 +15,7 @@ internal static partial class Program
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "protocol_vectors.json")));
             var vectors = doc.RootElement;
-            Equal(1, Int(vectors, "format_version"), "vector format version");
+            Equal(2, Int(vectors, "format_version"), "vector format version");
             byte[] keys = CheckHandshake(vectors);
             var frames = Items(vectors, "frames").ToDictionary(item => Str(item, "id"), Wire);
             CheckFrames(vectors, keys, frames);
@@ -37,6 +37,7 @@ internal static partial class Program
     private static byte[] CheckHandshake(JsonElement vectors)
     {
         var fixture = vectors.GetProperty("handshake");
+        Equal(2, Int(fixture, "protocol_version"), "handshake protocol version");
         byte[] pcEph = Hex(fixture, "client_eph_pub_hex");
         byte[] phoneEph = Hex(fixture, "server_eph_pub_hex");
         byte[] pcId = Hex(fixture, "client_id_pub_hex");
@@ -58,10 +59,19 @@ internal static partial class Program
         foreach (var mode in Items(fixture, "modes"))
         {
             var pairing = (PairingMode)Int(mode, "pairing_mode");
+            var transport = (TransportMode)Int(mode, "transport_mode");
+            ushort port = checked((ushort)Int(mode, "server_udp_port"));
             Equal(modeCount++, (int)pairing, "pairing mode");
-            byte[] transcript = ProtocolCrypto.Transcript(pairing, Hex(mode, "client_nonce_hex"), pcEph, pcId,
-                Hex(mode, "server_nonce_hex"), phoneEph, phoneId, Hex(mode, "qr_token_hex"));
-            Equal(pairing == PairingMode.Qr ? 363 : 347, transcript.Length, "transcript size");
+            byte[] clientNonce = Hex(mode, "client_nonce_hex");
+            byte[] serverNonce = Hex(mode, "server_nonce_hex");
+            byte[] qr = Hex(mode, "qr_secret_hex");
+            byte[] opening = ProtocolCrypto.ClientCommitPreimage(pairing, transport, clientNonce, pcEph, pcId);
+            Equal(189, opening.Length, "commitment preimage size");
+            byte[] commit = ProtocolCrypto.ClientCommit(pairing, transport, clientNonce, pcEph, pcId);
+            Bytes(Hex(mode, "client_commit_hex"), commit, $"{pairing} client commitment");
+            byte[] transcript = ProtocolCrypto.Transcript(pairing, transport, port, clientNonce, pcEph, pcId,
+                serverNonce, phoneEph, phoneId, qr);
+            Equal(pairing == PairingMode.Qr ? 382 : 350, transcript.Length, "transcript size");
             Bytes(Hex(mode, "transcript_hex"), transcript, $"{pairing} transcript");
             byte[] hash = SHA256.HashData(transcript);
             Bytes(Hex(mode, "transcript_hash_hex"), hash, $"{pairing} transcript hash");
@@ -87,13 +97,61 @@ internal static partial class Program
             {
                 Bytes(Hex(mode, "sas_digest_hex"), ProtocolCrypto.SasDigest(hash), "SAS digest");
                 Equal(Str(mode, "sas_code"), ProtocolCrypto.SasCode(hash), "SAS code");
-                Equal("009853", ProtocolCrypto.SasCode(hash), "six-digit SAS with leading zeros");
+                Equal(6, ProtocolCrypto.SasCode(hash).Length, "six-digit SAS");
+            }
+            byte[] lePort = new byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(lePort, port);
+            byte[][] bodies =
+            [
+                [1, 2, (byte)pairing, (byte)transport, ..commit],
+                [2, 0, ..serverNonce, ..phoneEph, ..phoneId, ..lePort],
+                [3, ..clientNonce, ..pcEph, ..pcId],
+                [4, 0, ..Hex(mode, "server_signature_hex")],
+                [5, 0, ..Hex(mode, "client_signature_hex")],
+                [6, 0]
+            ];
+            var framed = Items(mode, "messages_framed_hex").ToArray();
+            Equal(6, framed.Length, "handshake message count");
+            using var wire = new MemoryStream();
+            for (int index = 0; index < bodies.Length; index++)
+            {
+                long offset = wire.Position;
+                HandshakeClient.WriteMessageAsync(wire, bodies[index], CancellationToken.None).GetAwaiter().GetResult();
+                Bytes(Convert.FromHexString(framed[index].GetString()!), wire.ToArray().AsSpan((int)offset),
+                    $"{pairing} framed handshake message {index + 1}");
+            }
+            wire.Position = 0;
+            foreach (var body in bodies)
+                Bytes(body, HandshakeClient.ReadMessageAsync(wire, body.Length, CancellationToken.None)
+                    .GetAwaiter().GetResult(), "read one coalesced handshake message");
+            Equal(wire.Length, wire.Position, "all framed handshakes consumed");
+            if (pairing == PairingMode.Qr)
+            {
+                Equal(32, qr.Length, "off-wire QR secret size");
+                Check(wire.ToArray().AsSpan().IndexOf(qr) < 0, "QR secret appears on wire");
+                qr[0] ^= 1;
+                byte[] wrongHash = SHA256.HashData(ProtocolCrypto.Transcript(pairing, transport, port,
+                    clientNonce, pcEph, pcId, serverNonce, phoneEph, phoneId, qr));
+                Check(!ProtocolCrypto.Verify(phoneId, false, wrongHash, Hex(mode, "server_signature_hex")) &&
+                    !ProtocolCrypto.Verify(pcId, true, wrongHash, Hex(mode, "client_signature_hex")),
+                    "both signatures must bind the off-wire secret");
             }
             if ((int)pairing == Int(vectors, "frame_pairing_mode"))
                 frameKeys = keys;
         }
+        var mismatch = fixture.GetProperty("commit_mismatch");
+        int badMode = Int(mismatch, "pairing_mode");
+        var original = Items(fixture, "modes").Single(mode => Int(mode, "pairing_mode") == badMode);
+        byte[] badReveal = Hex(mismatch, "reveal_framed_hex");
+        Equal((ushort)163, BinaryPrimitives.ReadUInt16LittleEndian(badReveal), "altered reveal length");
+        Equal((byte)3, badReveal[2], "altered reveal type");
+        byte[] badCommit = ProtocolCrypto.ClientCommit((PairingMode)badMode, (TransportMode)Int(original, "transport_mode"),
+            badReveal.AsSpan(3, 32), badReveal.AsSpan(35, 65), badReveal.AsSpan(100, 65));
+        Check(!CryptographicOperations.FixedTimeEquals(Hex(original, "client_commit_hex"), badCommit),
+            "altered opening must fail the commitment");
+        Bytes([2, 0, 4, 5], Hex(mismatch, "response_framed_hex"), "ERR_COMMIT response");
         Equal(3, modeCount, "pairing fixture count");
-        Console.WriteLine("PASS 3 handshake modes, P-256 ECDH, both signature roles, QR fingerprint, HKDF and SAS");
+        Console.WriteLine("PASS 3 handshake v2 modes, 189-byte commitment, 18 messages, commit mismatch, QR binding, ECDH, HKDF and SAS");
         return frameKeys ?? throw new InvalidDataException("Missing frame key schedule.");
     }
 

@@ -16,6 +16,12 @@ internal object Commands {
     const val TONE_START = "tone_start"
     const val TONE_STOP = "tone_stop"
     const val AUTO_SAS = "auto_sas"
+    const val ARM_QR = "arm_qr"
+    const val QR_LISTEN = "qr_listen"
+    const val MIC_START = "mic_start"
+    const val MIC_STOP = "mic_stop"
+    const val STREAM2_STOP = "stream2_stop"
+    const val CONFIG_PROPOSE = "config_propose"
     const val CAPTURE_WAITING = "capture_waiting"
     const val CAPTURE_CANCELLED = "capture_cancelled"
     const val PROJECTION_GRANTED = "projection_granted"
@@ -24,6 +30,9 @@ internal object Commands {
     const val FORGET_PEERS = "forget_peers"
     const val SOURCE = "source"
     const val MEDIA = "media"
+    const val MIC = "mic"
+    const val MIC_PROCESSING = "processing"
+    const val QR_JSON = "qr_json"
     const val SYNTHETIC_TONE = "synthetic_tone"
     const val EXCLUDE_SELF = "exclude_self"
     const val MUTE_PHONE = "mute_phone"
@@ -31,7 +40,8 @@ internal object Commands {
     const val RESULT = "projection_result"
     const val GRANT = "projection_grant"
     const val DEBUG_TOKEN = "debug_token"
-    val adb = setOf(START_SERVER, STOP_SERVER, CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP, AUTO_SAS)
+    val adb = setOf(START_SERVER, STOP_SERVER, CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP,
+        AUTO_SAS, ARM_QR, MIC_START, MIC_STOP, STREAM2_STOP)
 }
 
 /** Declared only in debug builds and callable by adb shell via the platform DUMP permission. */
@@ -41,7 +51,7 @@ class CommandReceiver : BroadcastReceiver() {
         val action = intent.getStringExtra(Commands.ACTION) ?: return
         if (action !in Commands.adb) return
         val extras = intent.extras
-        val needsActivity = action == Commands.CAPTURE_START &&
+        val needsActivity = action in setOf(Commands.CAPTURE_START, Commands.MIC_START) &&
             intent.getStringExtra(Commands.SOURCE) != Commands.SYNTHETIC_TONE
         if (needsActivity || !MimiWireService.dispatch(context, action, extras)) {
             if (action == Commands.AUTO_SAS) return

@@ -72,23 +72,39 @@ internal object ProtocolCrypto {
             doPhase(peer, true)
             generateSecret()
         }
-        require(secret.size in 1..32)
-        return if (secret.size == 32) secret else ByteArray(32 - secret.size) + secret
+        if (secret.size == 32) return secret
+        return try {
+            require(secret.size in 1..31)
+            ByteArray(32).also { secret.copyInto(it, 32 - secret.size) }
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    fun clientCommit(mode: Int, transport: Int, clientNonce: ByteArray, clientEph: ByteArray, clientId: ByteArray): ByteArray {
+        require(mode in 0..2 && transport in 0..1)
+        require(clientNonce.size == 32 && clientEph.size == 65 && clientId.size == 65)
+        return sha256(ascii("MimiWire-v2-ClientCommit") + byteArrayOf(2, mode.toByte(), transport.toByte()) +
+            clientNonce + clientEph + clientId)
     }
 
     fun transcript(
-        mode: Int,
+        mode: Int, transport: Int, serverUdpPort: Int,
         clientNonce: ByteArray, clientEphemeral: ByteArray, clientIdentity: ByteArray,
         serverNonce: ByteArray, serverEphemeral: ByteArray, serverIdentity: ByteArray,
-        token: ByteArray,
+        qrSecret: ByteArray,
     ): ByteArray {
-        require(mode in 0..2 && token.size == if (mode == 1) 16 else 0)
+        require(mode in 0..2 && qrSecret.size == if (mode == 1) 32 else 0)
+        require(transport in 0..1 && serverUdpPort in 0..65535 && (transport == 0) == (serverUdpPort == 0))
         require(clientNonce.size == 32 && serverNonce.size == 32)
         require(clientEphemeral.size == 65 && clientIdentity.size == 65 &&
             serverEphemeral.size == 65 && serverIdentity.size == 65)
-        return ascii("MimiWire-v1-Handshake") + byteArrayOf(1, mode.toByte()) +
+        val prefix = byteArrayOf(2, mode.toByte(), transport.toByte(), 0, 0).apply { put16(3, serverUdpPort) }
+        return (ascii("MimiWire-v2-Handshake") + prefix +
             clientNonce + clientEphemeral + clientIdentity +
-            serverNonce + serverEphemeral + serverIdentity + token
+            serverNonce + serverEphemeral + serverIdentity).let {
+            if (qrSecret.isEmpty()) it else it.copyOf(it.size + qrSecret.size).also { dst -> qrSecret.copyInto(dst, it.size) }
+        }
     }
 
     fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -111,7 +127,7 @@ internal object ProtocolCrypto {
         }.getOrDefault(false)
 
     private fun signatureMessage(server: Boolean, hash: ByteArray): ByteArray =
-        ascii(if (server) "MimiWire-v1-ServerSig" else "MimiWire-v1-ClientSig") + hash
+        ascii(if (server) "MimiWire-v2-ServerSig" else "MimiWire-v2-ClientSig") + hash
 
     fun derToP1363(der: ByteArray): ByteArray {
         require(der.size in 8..72 && der.u8(0) == 0x30 && der.u8(1) == der.size - 2)
@@ -151,7 +167,7 @@ internal object ProtocolCrypto {
             mac.init(SecretKeySpec(hash, "HmacSHA256"))
             prk = mac.doFinal(secret)
             mac.init(SecretKeySpec(prk, "HmacSHA256"))
-            val info = ascii("MimiWire-v1-Keys")
+            val info = ascii("MimiWire-v2-Keys")
             for (i in 0..2) {
                 mac.update(previous)
                 mac.update(info)
@@ -171,7 +187,7 @@ internal object ProtocolCrypto {
         }
     }
 
-    fun sasDigest(hash: ByteArray) = sha256(hash + ascii("MimiWire-v1-SAS"))
+    fun sasDigest(hash: ByteArray) = sha256(hash + ascii("MimiWire-v2-SAS"))
 
     fun sas(hash: ByteArray): String {
         val decimal = (ByteBuffer.wrap(sasDigest(hash)).int and Int.MAX_VALUE) % 1_000_000
@@ -245,6 +261,10 @@ internal data class WireHeader(
         const val PCM = 0x12
         const val PING = 0x13
         const val PONG = 0x14
+        const val FLAG_HAS_RED = 0x01
+        const val FLAG_CFG_EPOCH_SYNC = 0x02
+        const val FLAG_SILENCE = 0x04
+        const val FLAG_EOS = 0x08
 
         fun read(bytes: ByteArray) = WireHeader(
             bytes.u8(0), bytes.u8(1), bytes.u8(2), bytes.u8(3), bytes.le32(4),
@@ -301,8 +321,11 @@ private fun isControlJson(payload: ByteArray): Boolean = runCatching {
         reader.beginObject()
         var version = false
         var operation = false
+        val fields = mutableSetOf<String>()
         while (reader.hasNext()) {
-            when (reader.nextName()) {
+            val field = reader.nextName()
+            if (!fields.add(field)) return false
+            when (field) {
                 "v" -> {
                     if (version || reader.peek() != JsonToken.NUMBER || reader.nextString() != "1") return false
                     version = true

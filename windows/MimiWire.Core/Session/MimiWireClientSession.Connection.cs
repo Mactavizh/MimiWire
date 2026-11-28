@@ -1,8 +1,10 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using MimiWire.Core.Audio;
+using MimiWire.Core.Config;
 using MimiWire.Core.Native;
 using MimiWire.Core.Protocol;
 using MimiWire.Core.Transport;
@@ -11,12 +13,17 @@ namespace MimiWire.Core.Session;
 
 public sealed partial class MimiWireClientSession
 {
-    private sealed class Connection(MediaTransport transport, HandshakeResult handshake)
+    private sealed class Connection(MediaTransport transport, HandshakeResult handshake, TransportKind kind)
     {
         internal readonly FrameCodec Codec = handshake.Codec;
         internal readonly string Fingerprint = handshake.PeerFingerprint;
         internal readonly MediaTransport Transport = transport;
+        internal readonly TransportKind Kind = kind;
+        internal readonly IncomingAudio Media = new();
+        internal readonly IncomingAudio Mic = new();
+        private readonly object _controlWrites = new();
         internal readonly TaskCompletionSource<ConnectedDevice> Hello = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Confirmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource DatagramBound = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly ConcurrentDictionary<ulong, FrameLink> Pings = new();
         internal readonly Channel<Inbound> Inbox = Channel.CreateBounded<Inbound>(new BoundedChannelOptions(256)
@@ -25,16 +32,29 @@ public sealed partial class MimiWireClientSession
         });
         internal long LastPongUs = (long)MonotonicClock.NowUs;
         internal double RttMs = -1;
-        internal bool Receiving;
-        internal byte Epoch;
-        internal FrameType CodecType;
-        internal ulong LastAudibleUs;
-        internal bool OutputBlocked;
+        internal AudioStreamConfig? LastPcConfig;
 
         internal void SendJson<T>(T value)
         {
-            byte[] wire = Codec.Encode(FrameType.ControlJson, JsonSerializer.SerializeToUtf8Bytes(value), FrameLink.Stream);
-            Enqueue(wire);
+            if (!TrySendJson(value))
+                throw new IOException("TCP control queue is full or closed.");
+        }
+
+        internal Task SendJsonWritten<T>(T value)
+        {
+            var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!TrySendJson(value, written))
+                throw new IOException("TCP control queue is full or closed.");
+            return written.Task;
+        }
+
+        internal bool TrySendJson<T>(T value, TaskCompletionSource? written = null)
+        {
+            lock (_controlWrites)
+            {
+                byte[] wire = Codec.Encode(FrameType.ControlJson, JsonSerializer.SerializeToUtf8Bytes(value), FrameLink.Stream);
+                return Transport.TryEnqueue(wire, ulong.MaxValue, isControl: true, written);
+            }
         }
 
         private void Enqueue(byte[] wire)
@@ -45,10 +65,10 @@ public sealed partial class MimiWireClientSession
 
         private ValueTask SendAsync(FrameType type, byte[] payload, FrameLink link, CancellationToken ct)
         {
-            byte[] wire = Codec.Encode(type, payload, link);
             if (link == FrameLink.Datagram)
-                return Transport.SendDatagramAsync(wire, ct);
-            Enqueue(wire);
+                return Transport.SendDatagramAsync(Codec.Encode(type, payload, link), ct);
+            lock (_controlWrites)
+                Enqueue(Codec.Encode(type, payload, link));
             return ValueTask.CompletedTask;
         }
 
@@ -74,6 +94,9 @@ public sealed partial class MimiWireClientSession
             if ((link == FrameLink.Datagram && frame.Type == FrameType.ControlJson) ||
                 (frame.Header.StreamId != 0 && link != Transport.KeepaliveLink))
                 return ValueTask.CompletedTask;
+            if (frame.Type is FrameType.Ping or FrameType.Pong)
+                return Hello.Task.IsCompletedSuccessfully ? KeepaliveAsync(new Inbound(frame, link, arrival), ct) :
+                    ValueTask.CompletedTask;
             if (frame.Header.StreamId != 0)
             {
                 Inbox.Writer.TryWrite(new Inbound(frame, link, arrival));
@@ -103,11 +126,11 @@ public sealed partial class MimiWireClientSession
         }
     }
 
-    private async Task RunConnectionAsync(Target target, bool autoAcceptSas, byte[]? qrToken,
+    private async Task RunConnectionAsync(Target target, bool autoAcceptSas, QrAttempt? qr,
         TaskCompletionSource ready, Action onConnected, CancellationToken ct)
     {
         using var work = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var setup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var setup = CancellationTokenSource.CreateLinkedTokenSource(ct, qr?.Invalidated ?? CancellationToken.None);
         setup.CancelAfter(TimeSpan.FromSeconds(65));
         MediaTransport? transport = null;
         Connection? connection = null;
@@ -118,10 +141,12 @@ public sealed partial class MimiWireClientSession
             Publish(s => s with
             {
                 LinkState = resuming ? LinkState.Reconnecting : LinkState.Connecting,
+                PairingState = PairingState.Unpaired,
                 TransportKind = target.Kind, SessionId = Guid.NewGuid().ToString("N")[..8],
-                ReceiverStats = default, RttMs = null, AuthFailures = 0, ReplaysDropped = 0,
+                ReceiverStats = default, MicReceiverStats = default, RttMs = null, AuthFailures = 0, ReplaysDropped = 0,
                 TxDroppedExpired = 0, TxWriteBlockP99Ms = 0,
                 PeerCaptureState = resuming ? s.PeerCaptureState : PeerCaptureAuthState.NotRequested,
+                PeerMicAuthState = PeerCaptureAuthState.NotGranted,
                 StatusMessage = "Connecting to phone"
             });
             var (deviceId, key) = _identity.Open();
@@ -129,22 +154,22 @@ public sealed partial class MimiWireClientSession
             string? pin = _identity.PinFor(target.Locator);
             if (resuming && pin is null)
                 throw new PairingException("The saved pairing was revoked.");
-            PairingMode mode = qrToken is not null ? PairingMode.Qr : pin is not null ? PairingMode.PairedResume : PairingMode.Sas;
+            PairingMode mode = qr is not null ? PairingMode.Qr : pin is not null ? PairingMode.PairedResume : PairingMode.Sas;
             transport = await target.Open(setup.Token).ConfigureAwait(false);
             Publish(s => s with
             {
                 LinkState = LinkState.Handshaking,
-                PairingState = mode == PairingMode.Qr ? PairingState.PairingPending :
-                    pin is null ? PairingState.Unpaired : PairingState.Paired,
+                PairingState = mode == PairingMode.PairedResume ? s.PairingState : PairingState.PairingPending,
                 StatusMessage = "Verifying phone identity"
             });
             var handshake = await HandshakeClient.ConnectAsync(transport.Stream, identity,
                 target.Kind == TransportKind.LanUdp ? TransportMode.LanSplitUdp : TransportMode.StreamMultiplex,
-                mode, pin, qrToken ?? Array.Empty<byte>(), (code, token) => ConfirmAsync(code, autoAcceptSas, token),
+                mode, pin, qr?.Secret ?? Array.Empty<byte>(), (code, token) => ConfirmAsync(code, autoAcceptSas, token),
                 setup.Token).ConfigureAwait(false);
-            connection = new Connection(transport, handshake);
+            connection = new Connection(transport, handshake, target.Kind);
             transport.OpenDatagram(handshake.ServerUdpPort);
             _receiver.Reset();
+            _micReceiver.Reset();
             Task io = transport.Run(connection.OnWireAsync);
             Task dsp = PumpAsync(connection, work.Token);
             background.Add(dsp);
@@ -157,11 +182,21 @@ public sealed partial class MimiWireClientSession
             });
             await AwaitPhaseAsync(connection.Hello.Task, io, dsp, setup.Token).ConfigureAwait(false);
             if (target.Kind == TransportKind.LanUdp)
-                await AwaitPhaseAsync(BindUdpAsync(connection, work.Token), io, dsp, setup.Token).ConfigureAwait(false);
-            _identity.Pin(target.Locator, connection.Fingerprint);
+                await AwaitPhaseAsync(BindUdpAsync(connection, setup.Token), io, dsp, setup.Token).ConfigureAwait(false);
             ConnectedDevice phone = await connection.Hello.Task.ConfigureAwait(false);
-            Publish(s => s with { LinkState = LinkState.Connected, PairingState = PairingState.Paired,
-                ConnectedDevice = phone, StatusMessage = $"Connected to {phone.DeviceName}" });
+            lock (_sync)
+            {
+                setup.Token.ThrowIfCancellationRequested();
+                if (qr is not null && !IsQrCurrent(qr.Offer))
+                    throw new PairingException("The PC QR offer expired or was replaced.");
+                _identity.Pin(target.Locator, connection.Fingerprint);
+                if (qr is not null)
+                    ClearQrOffer();
+                _activeConnection = connection;
+                Publish(s => s with { LinkState = LinkState.Connected, PairingState = PairingState.Paired,
+                    ConnectedDevice = phone, StatusMessage = $"Connected to {phone.DeviceName}" });
+                connection.Confirmed.TrySetResult();
+            }
             ready.TrySetResult();
             onConnected();
             Task keepalive = KeepaliveLoopAsync(connection, work.Token);
@@ -171,15 +206,30 @@ public sealed partial class MimiWireClientSession
             ct.ThrowIfCancellationRequested();
             throw new IOException("Phone link stopped.");
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && qr?.Invalidated.IsCancellationRequested == true)
+        {
+            throw new PairingException("The PC QR offer expired, was cancelled or was replaced.");
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && setup.IsCancellationRequested)
         {
             throw new TimeoutException("Phone handshake timed out.");
         }
         finally
         {
-            _pump.Active = false;
+            Task stopPc;
+            lock (_sync)
+            {
+                if (ReferenceEquals(_activeConnection, connection))
+                    _activeConnection = null;
+                stopPc = StopPcAudioLocked(null);
+                _pump.Active = false;
+                _micPump.Active = false;
+                _micPump.ClearPeaks();
+                Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null });
+            }
             await work.CancelAsync().ConfigureAwait(false);
             await Task.WhenAll(background).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await stopPc.ConfigureAwait(false);
             try
             {
                 if (connection is not null)
@@ -246,60 +296,74 @@ public sealed partial class MimiWireClientSession
             while (due <= now)
             {
                 _pump.Fill(block, (due - start) * 48 / 1000, due);
+                _micPump.Fill(block, (due - start) * 48 / 1000, due);
                 due += 10_000;
             }
         }
     }
 
+    [LibraryImport("winmm.dll")]
+    private static partial uint timeBeginPeriod(uint uPeriod);
+
+    [LibraryImport("winmm.dll")]
+    private static partial uint timeEndPeriod(uint uPeriod);
+
     private async Task PumpAsync(Connection connection, CancellationToken ct)
     {
-        using var ticker = new PeriodicTimer(TimeSpan.FromMilliseconds(4));
-        ulong nextStats = MonotonicClock.NowUs;
-        ulong nextMetrics = nextStats + 1_000_000;
-        do
+        bool hiRes = timeBeginPeriod(1) == 0;
+        try
         {
-            int available = connection.Inbox.Reader.Count;
-            for (int i = 0; i < available && connection.Inbox.Reader.TryRead(out var inbound); i++)
+            using var ticker = new PeriodicTimer(TimeSpan.FromMilliseconds(4));
+            ulong nextStats = MonotonicClock.NowUs;
+            ulong nextMetrics = nextStats + 1_000_000;
+            do
             {
-                if (inbound.Frame.Type == FrameType.ControlJson)
-                    HandleControl(connection, inbound.Frame.Payload, inbound.ArrivalUs);
-                else if (!connection.Hello.Task.IsCompletedSuccessfully)
-                    continue;
-                else if (inbound.Frame.Type is FrameType.Ping or FrameType.Pong)
-                    await connection.KeepaliveAsync(inbound, ct).ConfigureAwait(false);
-                else if (connection.Receiving && inbound.Frame.Header.StreamId == 1 &&
-                    inbound.Frame.Header.CfgEpoch == connection.Epoch && inbound.Frame.Type == connection.CodecType)
-                    _receiver.Push(inbound.Frame.Header, inbound.Frame.Payload, inbound.ArrivalUs);
-            }
-            PublishEndpoint();
-            ulong now = MonotonicClock.NowUs;
-            if (connection.Receiving)
-            {
-                if (Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing)
-                    BlockOutput(connection);
-                else
+                int available = connection.Inbox.Reader.Count;
+                for (int i = 0; i < available && connection.Inbox.Reader.TryRead(out var inbound); i++)
                 {
-                    if (_receiver.Process(now) != MwStatus.Ok)
-                        throw new IOException("Native receiver processing failed.");
-                    UpdateFlow(connection, now);
+                    lock (_sync)
+                    {
+                        if (inbound.Frame.Type == FrameType.ControlJson)
+                            HandleControl(connection, inbound.Frame.Payload, inbound.ArrivalUs);
+                        else if (connection.Confirmed.Task.IsCompletedSuccessfully)
+                            PushAudio(connection, inbound);
+                    }
+                    if (connection.Hello.Task.IsCompletedSuccessfully)
+                        await connection.Confirmed.Task.WaitAsync(ct).ConfigureAwait(false);
                 }
-            }
-            if (now >= nextStats)
-            {
-                bool emit = connection.Receiving && now >= nextMetrics;
-                PublishStats(connection, emit);
-                UpdateLinkHealth(connection);
-                nextStats = now + 100_000;
-                if (now >= nextMetrics)
-                    nextMetrics = now + 1_000_000;
-            }
-        } while (await ticker.WaitForNextTickAsync(ct).ConfigureAwait(false));
+                PublishEndpoint();
+                ulong now = MonotonicClock.NowUs;
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_activeConnection, connection))
+                    {
+                        PumpPcAudio(connection, now);
+                        ProcessIncomingAudio(connection, now);
+                    }
+                }
+                if (now >= nextStats)
+                {
+                    bool emit = now >= nextMetrics;
+                    PublishStats(connection, emit);
+                    UpdateLinkHealth(connection);
+                    nextStats = now + 100_000;
+                    if (now >= nextMetrics)
+                        nextMetrics = now + 1_000_000;
+                }
+            } while (await ticker.WaitForNextTickAsync(ct).ConfigureAwait(false));
+        }
+        finally
+        {
+            if (hiRes) _ = timeEndPeriod(1);
+        }
     }
 
     private void PublishStats(Connection connection, bool writeMetrics)
     {
         var stats = _receiver.GetStats();
         var peaks = _pump.Peaks;
+        var micStats = _micReceiver.GetStats();
+        var micPeaks = _micPump.Peaks;
         lock (_sync)
         {
             double rtt = Volatile.Read(ref connection.RttMs);
@@ -308,24 +372,13 @@ public sealed partial class MimiWireClientSession
                 ReceiverStats = stats, RttMs = rtt < 0 ? null : rtt,
                 AuthFailures = connection.Codec.AuthFailures, ReplaysDropped = connection.Codec.ReplaysDropped,
                 TxDroppedExpired = connection.Transport.Expired, TxWriteBlockP99Ms = connection.Transport.WriteBlockP99Ms,
-                PeakL = peaks.Left, PeakR = peaks.Right
+                PeakL = peaks.Left, PeakR = peaks.Right, MicReceiverStats = micStats,
+                MicPeakL = micPeaks.Left, MicPeakR = micPeaks.Right,
+                PcPeakL = _pcSender?.Capture.PeakL ?? 0, PcPeakR = _pcSender?.Capture.PeakR ?? 0
             };
             if (writeMetrics)
                 _telemetry.Metrics(_snapshot);
         }
-    }
-
-    private void UpdateFlow(Connection connection, ulong now)
-    {
-        var rms = _pump.Rms;
-        bool audible = Math.Max(rms.Left, rms.Right) >= 0.0002511886f;
-        if (audible)
-            connection.LastAudibleUs = now;
-        if (!audible && now - connection.LastAudibleUs < 2_000_000)
-            return;
-        StreamFlowState next = audible ? StreamFlowState.ActiveAudible : StreamFlowState.ActiveSilent;
-        Publish(s => s.PhoneMedia == next ? s : s with { PhoneMedia = next,
-            StatusMessage = audible ? "Receiving phone media" : "捕获已启动，当前未检测到声音" });
     }
 
     private void UpdateLinkHealth(Connection connection)
@@ -363,111 +416,225 @@ public sealed partial class MimiWireClientSession
             Publish(s => s with { StatusMessage = ReadString(json, "message") ?? "Phone reported an error" });
             return;
         }
-        if (ReadInt(json, "stream_id") != 1)
+        int streamId = ReadInt(json, "stream_id");
+        if (streamId == 2)
+        {
+            if (op == "stream_stop")
+                StopPcAudioLocked(null);
+            else if (op == "config_propose" && _pcSender is { Config: not null } sender)
+            {
+                if (TryReadConfig(json, connection.Kind, out var requested))
+                    ConfigurePcAudio(sender, requested);
+                else
+                    ReportConfigError(connection, 2);
+            }
+            return;
+        }
+        if (streamId is not (1 or 3))
+            return;
+        bool mic = streamId == 3;
+        var incoming = mic ? connection.Mic : connection.Media;
+        var pump = mic ? _micPump : _pump;
+        if (mic && !incoming.Requested && !incoming.Receiving && op != "stream_start")
             return;
         switch (op)
         {
             case "stream_start":
                 if (ReadInt(json, "sample_rate") == 48000 && ReadInt(json, "channels") == 2 &&
-                    ReadInt(json, "frame_ms") is 5 or 10 or 20 && TryConfig(json, out byte epoch, out FrameType codec))
-                    StartMedia(connection, epoch, codec, now);
-                break;
-            case "config_propose":
-                if (connection.Receiving && TryConfig(json, out byte nextEpoch, out FrameType nextCodec) &&
-                    nextEpoch == (byte)(connection.Epoch + (nextCodec == connection.CodecType ? 0 : 1)))
+                    ReadInt(json, "cfg_epoch") is >= 0 and <= 255 &&
+                    TryReadConfig(json, connection.Kind, out var start))
                 {
-                    connection.SendJson(new { v = 1, op = "config_ack", stream_id = 1, cfg_epoch = nextEpoch,
-                        codec = ReadString(json, "codec") });
-                    if (nextEpoch != connection.Epoch)
-                        StartMedia(connection, nextEpoch, nextCodec, now);
+                    if (mic) incoming.Requested = true;
+                    StartIncoming(connection, mic, start, now);
+                }
+                break;
+            case "config_ack":
+                if (incoming.Receiving && incoming.Config is { } current &&
+                    ReadInt(json, "cfg_epoch") is >= 0 and <= 255 &&
+                    TryReadConfig(json, connection.Kind, out var acknowledged) &&
+                    acknowledged.ConfigEpoch == WithNextEpoch(acknowledged, current).ConfigEpoch)
+                {
+                    if (acknowledged.ConfigEpoch != current.ConfigEpoch)
+                        (mic ? _micReceiver : _receiver).Reset();
+                    incoming.Config = acknowledged;
+                    Publish(s => mic ? s with { PhoneMicConfig = acknowledged } :
+                        s with { PhoneMediaConfig = acknowledged, ConfigEpoch = acknowledged.ConfigEpoch });
                 }
                 break;
             case "stream_state":
-                HandleStreamState(connection, ReadString(json, "state"), ReadString(json, "detail"));
+                HandleStreamState(connection, mic, ReadString(json, "state"), ReadString(json, "detail"));
                 break;
             case "stream_stop":
                 string? reason = ReadString(json, "reason");
                 if (reason is "auth_revoked" or "lock_screen")
-                    HandleStreamState(connection, "waiting_auth", "projection_stopped");
+                    HandleStreamState(connection, mic, "waiting_auth", mic ? "mic_permission_denied" : "projection_stopped");
                 else
                 {
-                    StopMedia(connection);
-                    Publish(s => s with { PhoneMedia = StreamFlowState.Off, StatusMessage = reason ?? "Phone stopped media" });
+                    StopIncoming(incoming, pump);
+                    incoming.Requested = false;
+                    Publish(s => mic ? s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null } :
+                        s with { PhoneMedia = StreamFlowState.Off, PhoneMediaConfig = null,
+                            StatusMessage = reason ?? "Phone stopped media" });
                 }
                 break;
         }
     }
 
-    private void HandleStreamState(Connection connection, string? state, string? detail)
+    private void HandleStreamState(Connection connection, bool mic, string? state, string? detail)
     {
+        var incoming = mic ? connection.Mic : connection.Media;
+        var pump = mic ? _micPump : _pump;
         switch (state)
         {
             case "waiting_auth":
-                StopMedia(connection);
-                Publish(s => s with { PeerCaptureState = detail == "projection_stopped" ||
+                StopIncoming(incoming, pump);
+                Publish(s => mic ? s with
+                {
+                    PeerMicAuthState = detail == "mic_permission_denied_permanent" ?
+                        PeerCaptureAuthState.DeniedPermanent : PeerCaptureAuthState.NotGranted,
+                    PhoneMic = StreamFlowState.WaitingAuth, PhoneMicConfig = null
+                } : s with
+                {
+                    PeerCaptureState = detail == "projection_stopped" ||
                         s.PeerCaptureState == PeerCaptureAuthState.RevokedBySystem ? PeerCaptureAuthState.RevokedBySystem :
                         PeerCaptureAuthState.AwaitingUserConsent, PhoneMedia = StreamFlowState.WaitingAuth,
-                    StatusMessage = "等待手机重新授权（手机可能已锁屏或停止共享）" });
+                    PhoneMediaConfig = null, StatusMessage = "等待手机重新授权（手机可能已锁屏或停止共享）"
+                });
                 break;
             case "stopped":
-                StopMedia(connection);
-                Publish(s => s with { PhoneMedia = StreamFlowState.Off,
-                    PeerCaptureState = PeerCaptureAuthState.NotRequested, StatusMessage = detail ?? "Phone stopped media" });
+                StopIncoming(incoming, pump);
+                incoming.Requested = false;
+                Publish(s => mic ? s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null } :
+                    s with { PhoneMedia = StreamFlowState.Off, PhoneMediaConfig = null,
+                        PeerCaptureState = PeerCaptureAuthState.NotRequested,
+                        StatusMessage = detail ?? "Phone stopped media" });
                 break;
             case "active":
             case "capturing_silent":
-                Publish(s => s with { PeerCaptureState = PeerCaptureAuthState.Authorized });
+                Publish(s => mic ? s with { PeerMicAuthState = PeerCaptureAuthState.Granted } :
+                    s with { PeerCaptureState = PeerCaptureAuthState.Authorized });
                 break;
         }
     }
 
-    private void StartMedia(Connection connection, byte epoch, FrameType codec, ulong now)
+    private void StartIncoming(Connection connection, bool mic, AudioStreamConfig config, ulong now)
     {
-        if (connection.Receiving && connection.Epoch == epoch && connection.CodecType == codec)
+        var incoming = mic ? connection.Mic : connection.Media;
+        if (incoming.Receiving && incoming.Config == config)
             return;
-        _receiver.Reset();
-        connection.Epoch = epoch;
-        connection.CodecType = codec;
-        connection.LastAudibleUs = now;
-        connection.OutputBlocked = false;
-        connection.Receiving = true;
-        if (Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing)
+        (mic ? _micReceiver : _receiver).Reset();
+        incoming.Config = config;
+        incoming.LastAudibleUs = now;
+        incoming.OutputBlocked = false;
+        incoming.Receiving = true;
+        if (mic ? _micSelection is null && !MicReady() :
+            Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing)
         {
-            BlockOutput(connection);
+            if (mic)
+                BlockMic(connection);
+            else
+                BlockOutput(connection);
             return;
         }
-        _pump.Active = true;
-        Publish(s => s with { PhoneMedia = StreamFlowState.Starting, ConfigEpoch = epoch,
-            PeerCaptureState = PeerCaptureAuthState.Authorized, StatusMessage = "Starting phone media" });
+        if (mic)
+            _micPump.Active = _micSelection is null;
+        else
+            _pump.Active = true;
+        Publish(s => mic ? s with
+        {
+            PhoneMic = StreamFlowState.Starting, PhoneMicConfig = config, PeerMicAuthState = PeerCaptureAuthState.Granted
+        } : s with
+        {
+            PhoneMedia = StreamFlowState.Starting, PhoneMediaConfig = config, ConfigEpoch = config.ConfigEpoch,
+            PeerCaptureState = PeerCaptureAuthState.Authorized, StatusMessage = "Starting phone media"
+        });
+        incoming.PendingPresetProposal = null;
+        try
+        {
+            var desired = AudioPresets.Resolve(_audioSettings, connection.Kind);
+            if ((desired with { ConfigEpoch = config.ConfigEpoch }) != config)
+            {
+                if (!connection.TrySendJson(desired.Control("config_propose", mic ? 3 : 1)))
+                    incoming.PendingPresetProposal = desired;
+            }
+        }
+        catch (ArgumentException) { }
+    }
+
+    private void PushAudio(Connection connection, Inbound inbound)
+    {
+        byte streamId = inbound.Frame.Header.StreamId;
+        if (streamId is not (1 or 3))
+            return;
+        var incoming = streamId == 3 ? connection.Mic : connection.Media;
+        if (incoming.Receiving && incoming.Config is { } config &&
+            inbound.Frame.Header.CfgEpoch == config.ConfigEpoch && inbound.Frame.Type == config.FrameType)
+            (streamId == 3 ? _micReceiver : _receiver).Push(inbound.Frame.Header, inbound.Frame.Payload, inbound.ArrivalUs);
+    }
+
+    private void ProcessIncomingAudio(Connection connection, ulong now)
+    {
+        if (connection.Media.Receiving)
+        {
+            if (connection.Media.PendingPresetProposal is { } mediaPending &&
+                connection.TrySendJson(mediaPending.Control("config_propose", 1)))
+                connection.Media.PendingPresetProposal = null;
+            if (Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing)
+                BlockOutput(connection);
+            else
+                ProcessReceiver(connection.Media, _receiver, _pump, mic: false, now);
+        }
+        if (connection.Mic.Requested && _micSelection is null)
+        {
+            if (connection.Mic.Receiving && connection.Mic.PendingPresetProposal is { } micPending &&
+                connection.TrySendJson(micPending.Control("config_propose", 3)))
+                connection.Mic.PendingPresetProposal = null;
+            if (!MicReady())
+                BlockMic(connection);
+            else if (connection.Mic.Receiving)
+                ProcessReceiver(connection.Mic, _micReceiver, _micPump, mic: true, now);
+        }
+    }
+
+    private void ProcessReceiver(IncomingAudio incoming, CoreReceiver receiver, AudioOutputPump pump, bool mic, ulong now)
+    {
+        if (receiver.Process(now) != MwStatus.Ok)
+            throw new IOException("Native receiver processing failed.");
+        var rms = pump.Rms;
+        var next = DetectAudioFlow(Math.Max(rms.Left, rms.Right), now, ref incoming.LastAudibleUs);
+        if (next is { } flow && (mic ? _snapshot.PhoneMic : _snapshot.PhoneMedia) != flow)
+            Publish(s => mic ? s with { PhoneMic = flow } : s with { PhoneMedia = flow,
+                StatusMessage = flow == StreamFlowState.ActiveAudible ?
+                    "Receiving phone media" : "捕获已启动，当前未检测到声音" });
     }
 
     private void BlockOutput(Connection connection)
     {
-        StopMedia(connection);
-        if (!connection.OutputBlocked)
+        StopIncoming(connection.Media, _pump);
+        if (!connection.Media.OutputBlocked)
         {
-            connection.OutputBlocked = true;
+            connection.Media.OutputBlocked = true;
             connection.SendJson(new { v = 1, op = "stream_stop", stream_id = 1, reason = "endpoint_lost" });
         }
-        Publish(s => s with { PhoneMedia = StreamFlowState.ErrorActionRequired,
+        Publish(s => s with { PhoneMedia = StreamFlowState.ErrorActionRequired, PhoneMediaConfig = null,
             StatusMessage = "Selected audio output is unavailable" });
     }
 
-    private void StopMedia(Connection connection)
+    private static void StopIncoming(IncomingAudio incoming, AudioOutputPump pump)
     {
-        if (!connection.Receiving)
-            return;
-        connection.Receiving = false;
-        _pump.Active = false;
-        _pump.ClearPeaks();
+        incoming.Receiving = false;
+        incoming.Config = null;
+        incoming.PendingPresetProposal = null;
+        pump.Active = false;
+        pump.ClearPeaks();
     }
 
-    private static bool TryConfig(JsonElement obj, out byte epoch, out FrameType codec)
+    private static bool TryReadConfig(JsonElement json, TransportKind transport, out AudioStreamConfig config)
     {
-        int value = ReadInt(obj, "cfg_epoch");
-        epoch = (byte)value;
-        codec = ReadString(obj, "codec") switch { "opus" => FrameType.AudioOpus, "pcm16" => FrameType.AudioPcm16, _ => 0 };
-        return value is >= 0 and <= 255 && codec != 0;
+        config = new AudioStreamConfig(ReadString(json, "codec") ?? "", ReadInt(json, "frame_ms"),
+            ReadInt(json, "bitrate_kbps"), ReadInt(json, "red_depth"), ReadString(json, "mode") ?? "",
+            unchecked((byte)ReadInt(json, "cfg_epoch")));
+        return config.Supports(transport);
     }
 
     private static string? ReadString(JsonElement obj, string name) =>

@@ -1,5 +1,6 @@
 package com.mimiwire.app.service
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
@@ -23,6 +25,9 @@ import com.mimiwire.app.audio.CaptureEngine
 import com.mimiwire.app.audio.CaptureMeter
 import com.mimiwire.app.audio.IAudioSource
 import com.mimiwire.app.audio.MediaProjectionAudioSource
+import com.mimiwire.app.audio.MicAudioSource
+import com.mimiwire.app.audio.ReceiverStats
+import com.mimiwire.app.audio.StreamAudioConfig
 import com.mimiwire.app.audio.SyntheticToneAudioSource
 import com.mimiwire.app.audio.ToneGenerator
 import com.mimiwire.app.crypto.FileIdentityStore
@@ -32,6 +37,7 @@ import com.mimiwire.app.net.LinkInfo
 import com.mimiwire.app.net.LinkStats
 import com.mimiwire.app.net.MimiWireServer
 import com.mimiwire.app.net.ShareStatus
+import com.mimiwire.app.net.monotonicUs
 import com.mimiwire.app.telemetry.JsonlTelemetryWriter
 import com.mimiwire.app.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +46,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
 
 internal enum class CaptureAuth { NotRequested, AwaitingUserConsent, Authorized, RevokedBySystem, Denied }
 internal enum class StreamFlow { Off, WaitingAuth, Starting, ActiveSilent, ActiveAudible, ErrorRecoverable }
@@ -59,6 +66,15 @@ internal data class Dashboard(
     val sas: SasChallenge? = null,
     val stats: LinkStats? = null,
     val message: String? = null,
+    val stream2Flow: StreamFlow = StreamFlow.Off,
+    val stream2Meter: CaptureMeter? = null,
+    val stream2Stats: ReceiverStats? = null,
+    val stream2Muted: Boolean = false,
+    val micAuth: CaptureAuth = CaptureAuth.NotRequested,
+    val micFlow: StreamFlow = StreamFlow.Off,
+    val micMeter: CaptureMeter? = null,
+    val micProcessing: String = "voice",
+    val activeConfig: StreamAudioConfig = StreamAudioConfig.DEFAULT,
 )
 
 internal object MimiWireRuntime {
@@ -68,9 +84,8 @@ internal object MimiWireRuntime {
     private val debugTokens = ArrayDeque<String>(16)
     val state = MutableStateFlow(Dashboard())
     val qr = QrPairing()
-    var autoSas = false
-    // Stream 2 playback enters here when the Phase 2 render pipeline is added.
-    val stream2Active: Boolean get() = false
+    @Volatile var autoSas = false
+    @Volatile var stream2Active = false
 
     private fun prefs(context: Context) = context.getSharedPreferences("mimiwire_settings", Context.MODE_PRIVATE)
 
@@ -121,6 +136,10 @@ internal object MimiWireRuntime {
         state.update { it.copy(mute = enabled) }
     }
 
+    fun setStream2Muted(enabled: Boolean) {
+        state.update { it.copy(stream2Muted = enabled) }
+    }
+
     fun error(message: String) { state.update { it.copy(message = message) } }
 }
 
@@ -137,11 +156,18 @@ class MimiWireService : Service() {
     private var server: MimiWireServer? = null
     private var source: MediaProjectionAudioSource? = null
     private var engine: CaptureEngine? = null
+    private var micEngine: CaptureEngine? = null
+    private var micSynthetic = false
+    private var micProcessingActive = "voice"
+    private var playbackWasActive = false
+    private var playbackError = false
+    private val sasAuthorization = AtomicLong()
     private var request: String? = null
     private var nextGeneration = 0L
     private var captureMute = false
     private var savedVolume: Int? = null
     private var foreground = false
+    private var foregroundTypes = 0
     private var ticks = 0
 
     private val poll = object : Runnable {
@@ -157,12 +183,27 @@ class MimiWireService : Service() {
                     updateNotification()
                 }
             }
+            val mic = micEngine
+            if (mic != null && before.micFlow in setOf(StreamFlow.ActiveAudible, StreamFlow.ActiveSilent)) {
+                val flow = if (mic.meter.silent) StreamFlow.ActiveSilent else StreamFlow.ActiveAudible
+                if (flow != before.micFlow) {
+                    setMicFlow(flow)
+                    sendMicState(mic)
+                    updateNotification()
+                }
+            }
+            updatePlayback()
             if (++ticks % 10 == 0) {
                 server?.keepalive()
                 val stats = server?.stats()
                 state.update { it.copy(stats = stats, address = localAddress()) }
-                if (stats != null && capture != null && server?.streamTarget?.generation == capture.generation)
-                    telemetry?.metrics(stats, capture.meter)
+                if (stats != null && capture != null && server?.streamTarget1?.generation == capture.generation)
+                    telemetry?.metrics(stats, capture.meter, streamId = 1)
+                val playback = server?.playbackEngine
+                if (playback != null) server?.stats(2)?.let { telemetry?.metrics(it, playback.meter, 2, playback.stats) }
+                if (mic != null && server?.streamTarget3?.generation == mic.generation)
+                    server?.stats(3)?.let { telemetry?.metrics(it, mic.meter, 3) }
+                if (mic != null && !micSynthetic && !hasMicPermission()) micWaiting("mic_permission_denied", CaptureAuth.Denied)
             }
             main.postDelayed(this, 100)
         }
@@ -186,7 +227,11 @@ class MimiWireService : Service() {
         val action = intent?.action ?: return START_NOT_STICKY
         try {
             when (action) {
-                Commands.START_SERVER -> startServer()
+                Commands.START_SERVER -> {
+                    sasAuthorization.set(monotonicUs() + 120_000_000L)
+                    startServer()
+                }
+                Commands.QR_LISTEN -> startServer()
                 Commands.STOP_SERVER -> stopSelf()
                 Commands.CAPTURE_WAITING -> {
                     startServer()
@@ -214,11 +259,38 @@ class MimiWireService : Service() {
                         intent.getBooleanExtra(Commands.MUTE_PHONE, state.value.mute))
                 }
                 Commands.CAPTURE_STOP -> stopCapture()
+                Commands.MIC_START -> {
+                    val input = intent.getStringExtra(Commands.SOURCE) ?: Commands.MIC
+                    val processing = intent.getStringExtra(Commands.MIC_PROCESSING) ?: "voice"
+                    val synthetic = input == Commands.SYNTHETIC_TONE
+                    if ((!synthetic || BuildConfig.DEBUG) &&
+                        input in setOf(Commands.MIC, Commands.SYNTHETIC_TONE) && processing in setOf("voice", "raw")) {
+                        startServer()
+                        beginMic(processing, synthetic = synthetic)
+                    }
+                }
+                Commands.MIC_STOP -> stopMicCapture()
+                Commands.STREAM2_STOP -> server?.sendStreamStop(2, "user_stop")
+                Commands.CONFIG_PROPOSE -> {
+                    val config = StreamAudioConfig(
+                        codec = intent.getStringExtra("codec").orEmpty(),
+                        opusApp = intent.getStringExtra("mode").orEmpty(),
+                        frameMs = intent.getIntExtra("frame_ms", 0),
+                        bitrateKbps = intent.getIntExtra("bitrate_kbps", 0),
+                        redDepth = intent.getIntExtra("red_depth", -1),
+                    )
+                    val id = intent.getIntExtra("stream_id", -1)
+                    if (id in 1..3) server?.proposeStreamConfig(id, config)
+                }
                 Commands.TONE_START -> {
-                    startServer()
-                    refreshForeground(tonePlaying = true)
-                    tone.start()
-                    state.update { it.copy(tone = true) }
+                    if (MimiWireRuntime.stream2Active && source?.excludeAppUid == false) {
+                        MimiWireRuntime.error("电脑声音双向回放进行中，已禁止本机诊断测试音以防止回传")
+                    } else {
+                        startServer()
+                        refreshForeground(tonePlaying = true)
+                        tone.start()
+                        state.update { it.copy(tone = true) }
+                    }
                 }
                 Commands.TONE_STOP -> {
                     tone.close()
@@ -264,11 +336,29 @@ class MimiWireService : Service() {
                 }
             } },
             onPeerStreamStop = { streamId, reason -> main.post {
-                if (server === listener && streamId == 1) {
-                    stopCapture(peerStopReason = reason)
+                if (server === listener) {
+                    if (streamId == 1) stopCapture(peerStopReason = reason)
+                    if (streamId == 3) stopMicCapture(reason, peerStopped = true)
                     updateNotification()
                 }
-            } })
+            } },
+            authorizeSas = { sasAuthorization.getAndSet(0).let { it != 0L && it > monotonicUs() } },
+            onMicRequest = { enabled, processing, sessionActive -> main.post {
+                if (server === listener && sessionActive()) {
+                    if (enabled) beginMic(processing)
+                    else stopMicCapture(report = true)
+                    updateNotification()
+                }
+            } },
+            onPlaybackChanged = {
+                MimiWireRuntime.stream2Active = listener.playbackEngine != null
+                main.post {
+                    if (server === listener) {
+                        updatePlayback()
+                        updateNotification()
+                    }
+                }
+            })
         listener.start()
         server = listener
         setDiscoveryLock(true)
@@ -308,6 +398,7 @@ class MimiWireService : Service() {
         if (engine != null) stopCapture()
         val listener = checkNotNull(server)
         val generation = ++nextGeneration
+        listener.registerCaptureGeneration(1, generation)
         captureMute = mute
         val meter = CaptureMeter()
         state.update { it.copy(mode = mode, meter = meter, message = null) }
@@ -366,9 +457,8 @@ class MimiWireService : Service() {
             else -> "user_stop"
         }
         val status = if (revoked) ShareStatus(null, "waiting_auth", detail, "auth_revoked")
-            else ShareStatus(null, "stopped", detail, stopReason)
+            else ShareStatus(null, "stopped", detail, stopReason, notifyStop = peerStopReason == null)
         server?.updateShare(status)
-        setWifiLock(false)
         runCatching { media?.detach() }
         applyVolume(false)
         state.update {
@@ -387,6 +477,154 @@ class MimiWireService : Service() {
         if (!shuttingDown && foreground) refreshForeground()
     }
 
+    private fun hasMicPermission() =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun micWaiting(detail: String, auth: CaptureAuth) {
+        stopMicCapture(refresh = false, advertise = false)
+        setMicAuth(auth, detail)
+        setMicFlow(StreamFlow.WaitingAuth, detail)
+        server?.updateShare(ShareStatus(null, "waiting_auth", detail), streamId = 3, force = true)
+        if (foreground) refreshForeground()
+    }
+
+    private fun beginMic(processing: String, synthetic: Boolean = false) {
+        val listener = server ?: return
+        state.update { it.copy(micProcessing = processing) }
+        if (!synthetic && !hasMicPermission()) {
+            micWaiting("mic_permission_denied", CaptureAuth.Denied)
+            return
+        }
+        if (micEngine != null && micSynthetic == synthetic && micProcessingActive == processing) {
+            if (state.value.micFlow in setOf(StreamFlow.ActiveSilent, StreamFlow.ActiveAudible))
+                sendMicState(checkNotNull(micEngine), force = true)
+            return
+        }
+        stopMicCapture(refresh = false)
+        try {
+            refreshForeground(microphone = !synthetic)
+        } catch (_: SecurityException) {
+            val granted = hasMicPermission()
+            micWaiting(if (granted) "mic_foreground_required" else "mic_permission_denied",
+                if (granted) CaptureAuth.Authorized else CaptureAuth.Denied)
+            return
+        }
+        micSynthetic = synthetic
+        micProcessingActive = processing
+        val generation = ++nextGeneration
+        listener.registerCaptureGeneration(3, generation)
+        val meter = CaptureMeter()
+        state.update { it.copy(micMeter = meter, message = null) }
+        setMicAuth(if (synthetic) CaptureAuth.NotRequested else CaptureAuth.Authorized)
+        setMicFlow(StreamFlow.Starting)
+        val mic = if (synthetic) SyntheticToneAudioSource() else MicAudioSource(processing)
+        lateinit var capture: CaptureEngine
+        capture = CaptureEngine(generation, mic, listener, meter, streamId = 3,
+            onStarted = { main.post {
+                if (micEngine === capture) {
+                    setMicFlow(StreamFlow.ActiveAudible)
+                    sendMicState(capture)
+                    updateNotification()
+                }
+            } },
+            onError = { message -> main.post {
+                if (micEngine === capture) {
+                    if (!synthetic && !hasMicPermission()) {
+                        micWaiting("mic_permission_denied", CaptureAuth.Denied)
+                    } else {
+                        MimiWireRuntime.error(message)
+                        stopMicCapture("error")
+                    }
+                    updateNotification()
+                }
+            } })
+        micEngine = capture
+        capture.start()
+    }
+
+    private fun sendMicState(capture: CaptureEngine, force: Boolean = false) {
+        val detail = if (micSynthetic) "synthetic_tone" else micProcessingActive
+        val flow = if (capture.meter.silent) "capturing_silent" else "active"
+        server?.updateShare(ShareStatus(capture.generation, flow, detail), streamId = 3, force = force)
+    }
+
+    private fun stopMicCapture(
+        reason: String = "user_stop",
+        peerStopped: Boolean = false,
+        report: Boolean = false,
+        refresh: Boolean = true,
+        advertise: Boolean = true,
+    ) {
+        val capture = micEngine
+        val wasRunning = capture != null || state.value.micFlow != StreamFlow.Off
+        if (!wasRunning && !report) return
+        micEngine = null
+        capture?.close()
+        micSynthetic = false
+        if (advertise) server?.updateShare(
+            ShareStatus(null, "stopped", reason, reason, notifyStop = !peerStopped), streamId = 3, force = report,
+        )
+        state.update { it.copy(micMeter = null) }
+        setMicFlow(if (reason == "error") StreamFlow.ErrorRecoverable else StreamFlow.Off, reason)
+        if (refresh && foreground) refreshForeground()
+    }
+
+    private fun setMicAuth(auth: CaptureAuth, detail: String = "") {
+        val previous = state.value.micAuth
+        state.update { it.copy(micAuth = auth) }
+        telemetry?.state("mic_auth", previous.name, auth.name, detail)
+    }
+
+    private fun setMicFlow(flow: StreamFlow, detail: String = "") {
+        val previous = state.value.micFlow
+        state.update { it.copy(micFlow = flow) }
+        telemetry?.state("stream3_flow", previous.name, flow.name, detail)
+    }
+
+    private fun updatePlayback() {
+        val listener = server ?: return
+        val playback = listener.playbackEngine
+        val failure = playback?.failure
+        if (failure != null) {
+            playbackError = true
+            MimiWireRuntime.error(failure)
+            listener.sendStreamStop(2, "error")
+            return
+        }
+        val active = playback != null
+        if (active != playbackWasActive) {
+            playbackWasActive = active
+            if (active) {
+                playbackError = false
+                if (source?.excludeAppUid == false) {
+                    if (state.value.tone) {
+                        tone.close()
+                        state.update { it.copy(tone = false) }
+                    }
+                    MimiWireRuntime.error("电脑回放已从手机媒体共享中排除，并已关闭本机测试音以防止回传")
+                }
+            }
+            applyVolume(engine != null && captureMute)
+            if (foreground) refreshForeground()
+        }
+        val before = state.value
+        playback?.muted = before.stream2Muted
+        val flow = when {
+            playbackError -> StreamFlow.ErrorRecoverable
+            listener.playbackState == "waiting_auth" -> StreamFlow.WaitingAuth
+            playback == null -> StreamFlow.Off
+            listener.playbackState == "capturing_silent" || playback.meter.silent -> StreamFlow.ActiveSilent
+            else -> StreamFlow.ActiveAudible
+        }
+        val config = listener.streamTarget1?.format?.config ?: listener.streamTarget3?.format?.config
+            ?: playback?.format?.config ?: StreamAudioConfig.DEFAULT
+        state.update {
+            it.copy(stream2Flow = flow, stream2Meter = playback?.meter, stream2Stats = playback?.stats,
+                activeConfig = config)
+        }
+        telemetry?.state("stream2_flow", before.stream2Flow.name, flow.name, listener.playbackState)
+    }
+
     private fun applyMuteSetting() {
         if (engine == null) return
         captureMute = state.value.mute
@@ -394,8 +632,9 @@ class MimiWireService : Service() {
     }
 
     private fun applyVolume(mute: Boolean) {
+        val shouldMute = mute && !MimiWireRuntime.stream2Active
         try {
-            if (mute && savedVolume == null) {
+            if (shouldMute && savedVolume == null) {
                 val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
                 MimiWireRuntime.savePendingVolume(this, current)
                 try {
@@ -405,7 +644,7 @@ class MimiWireService : Service() {
                     MimiWireRuntime.clearPendingVolume(this)
                     throw error
                 }
-            } else if (!mute) {
+            } else if (!shouldMute) {
                 val previous = savedVolume ?: return
                 val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                 audio.setStreamVolume(AudioManager.STREAM_MUSIC, previous.coerceIn(0, max), 0)
@@ -422,7 +661,10 @@ class MimiWireService : Service() {
         state.update { it.copy(link = link, stats = if (link.state == "Disconnected") null else it.stats) }
         telemetry?.state("link", previous.state, link.state, link.peer.orEmpty())
         setDiscoveryLock(link.state != "Connected")
-        if (link.state == "Disconnected" && previous.state == "Connected" && engine != null) stopCapture()
+        if (link.state == "Disconnected" && previous.state != "Disconnected") {
+            if (engine != null) stopCapture()
+            stopMicCapture()
+        }
         updateNotification()
     }
 
@@ -467,12 +709,19 @@ class MimiWireService : Service() {
         }
     }
 
-    private fun refreshForeground(projecting: Boolean = source != null, tonePlaying: Boolean = state.value.tone) {
+    private fun refreshForeground(
+        projecting: Boolean = source != null,
+        tonePlaying: Boolean = state.value.tone,
+        microphone: Boolean = micEngine != null && !micSynthetic,
+    ) {
         var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         if (projecting) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        if (tonePlaying) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (tonePlaying || playbackWasActive) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (microphone) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (foreground && types == foregroundTypes) return
         startForeground(NOTIFICATION, notification(), types)
         foreground = true
+        foregroundTypes = types
     }
 
     private fun updateNotification() {
@@ -488,6 +737,8 @@ class MimiWireService : Service() {
                 (dashboard.link.mode?.let { if (dashboard.link.udpBound) "局域网" else if (it.telemetry == "usb_adb") "USB · ADB" else "局域网" }
                     ?: "等待电脑连接") + " · 媒体音频共享"
             dashboard.tone -> "440 Hz 本机测试音"
+            dashboard.micMeter != null -> "麦克风音频共享"
+            dashboard.stream2Meter != null -> "正在播放电脑音频"
             dashboard.link.peer != null -> "已连接 ${dashboard.link.peer}"
             else -> "等待电脑连接"
         }
@@ -499,6 +750,9 @@ class MimiWireService : Service() {
             .addAction(Notification.Action.Builder(null, if (savedVolume != null) "取消静音" else "静音",
                 notificationAction(1, Commands.TOGGLE_MUTE)).build())
             .addAction(Notification.Action.Builder(null, "停止", notificationAction(2, Commands.STOP_SERVER)).build())
+        if (dashboard.stream2Meter != null) {
+            builder.addAction(Notification.Action.Builder(null, "停止电脑播放", notificationAction(3, Commands.STREAM2_STOP)).build())
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
@@ -513,11 +767,13 @@ class MimiWireService : Service() {
         pendingRequestId = null
         main.removeCallbacks(poll)
         stopCapture(shuttingDown = true)
+        stopMicCapture(refresh = false)
         applyVolume(false)
         runCatching { tone.close() }
         state.value.sas?.resolve(false)
         runCatching { server?.close() }
         server = null
+        MimiWireRuntime.stream2Active = false
         MimiWireRuntime.qr.clear()
         setWifiLock(false)
         setDiscoveryLock(false)
@@ -537,6 +793,15 @@ class MimiWireService : Service() {
         internal fun hasPendingRequest(id: String): Boolean = running && pendingRequestId == id
 
         internal fun dispatch(context: Context, action: String, extras: Bundle? = null): Boolean {
+            if (action == Commands.ARM_QR) {
+                val qrJson = extras?.getString(Commands.QR_JSON) ?: return false
+                val offer = MimiWireRuntime.qr.armJsonReturningOffer(qrJson) ?: return false
+                if (!dispatch(context, Commands.QR_LISTEN)) {
+                    MimiWireRuntime.qr.cancel(offer)
+                    return false
+                }
+                return true
+            }
             if (action == Commands.AUTO_SAS) {
                 if (BuildConfig.DEBUG) {
                     MimiWireRuntime.autoSas = extras?.getBoolean("enabled") == true
@@ -547,8 +812,8 @@ class MimiWireService : Service() {
                 }
                 return true
             }
-            val launches = action in setOf(Commands.START_SERVER, Commands.TONE_START,
-                Commands.CAPTURE_WAITING, Commands.CAPTURE_START)
+            val launches = action in setOf(Commands.START_SERVER, Commands.QR_LISTEN, Commands.TONE_START,
+                Commands.CAPTURE_WAITING, Commands.CAPTURE_START, Commands.MIC_START)
             if (!running && action == Commands.FORGET_PEERS) {
                 MimiWireRuntime.qr.clear()
                 runCatching { FileIdentityStore(context.filesDir.toPath()).forgetPeers() }

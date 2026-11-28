@@ -7,6 +7,8 @@ namespace MimiWire.Core.Protocol;
 public enum PairingMode : byte { PairedResume, Qr, Sas }
 public enum WireDirection : byte { PcToPhone, PhoneToPc }
 
+public enum TransportMode : byte { StreamMultiplex, LanSplitUdp }
+
 public static class ProtocolCrypto
 {
     public static byte[] ExportPoint(ECParameters parameters)
@@ -51,28 +53,54 @@ public static class ProtocolCrypto
         throw new CryptographicException("Invalid P-256 shared secret length.");
     }
 
-    public static byte[] Transcript(PairingMode mode, ReadOnlySpan<byte> clientNonce,
-        ReadOnlySpan<byte> clientEphemeral, ReadOnlySpan<byte> clientIdentity, ReadOnlySpan<byte> serverNonce,
-        ReadOnlySpan<byte> serverEphemeral, ReadOnlySpan<byte> serverIdentity, ReadOnlySpan<byte> qrToken)
+    public static byte[] ClientCommit(PairingMode mode, TransportMode transport, ReadOnlySpan<byte> clientNonce,
+        ReadOnlySpan<byte> clientEphemeral, ReadOnlySpan<byte> clientIdentity) =>
+        SHA256.HashData(ClientCommitPreimage(mode, transport, clientNonce, clientEphemeral, clientIdentity));
+
+    internal static byte[] ClientCommitPreimage(PairingMode mode, TransportMode transport,
+        ReadOnlySpan<byte> clientNonce, ReadOnlySpan<byte> clientEphemeral, ReadOnlySpan<byte> clientIdentity)
     {
-        if (mode > PairingMode.Sas || clientNonce.Length != 32 || serverNonce.Length != 32 ||
-            qrToken.Length != (mode == PairingMode.Qr ? 16 : 0))
+        if (mode > PairingMode.Sas || transport > TransportMode.LanSplitUdp ||
+            clientNonce.Length != 32 || clientEphemeral.Length != 65 || clientIdentity.Length != 65)
+            throw new CryptographicException("Invalid client commitment fields.");
+        var result = new byte[189];
+        "MimiWire-v2-ClientCommit"u8.CopyTo(result);
+        result[24] = 2;
+        result[25] = (byte)mode;
+        result[26] = (byte)transport;
+        clientNonce.CopyTo(result.AsSpan(27));
+        clientEphemeral.CopyTo(result.AsSpan(59));
+        clientIdentity.CopyTo(result.AsSpan(124));
+        return result;
+    }
+
+    public static byte[] Transcript(PairingMode mode, TransportMode transport, ushort serverUdpPort,
+        ReadOnlySpan<byte> clientNonce,
+        ReadOnlySpan<byte> clientEphemeral, ReadOnlySpan<byte> clientIdentity, ReadOnlySpan<byte> serverNonce,
+        ReadOnlySpan<byte> serverEphemeral, ReadOnlySpan<byte> serverIdentity, ReadOnlySpan<byte> qrSecret)
+    {
+        if (mode > PairingMode.Sas || transport > TransportMode.LanSplitUdp ||
+            (transport == TransportMode.StreamMultiplex) != (serverUdpPort == 0) ||
+            clientNonce.Length != 32 || serverNonce.Length != 32 ||
+            qrSecret.Length != (mode == PairingMode.Qr ? 32 : 0))
             throw new CryptographicException("Invalid handshake transcript fields.");
         _ = ImportPoint(clientEphemeral);
         _ = ImportPoint(clientIdentity);
         _ = ImportPoint(serverEphemeral);
         _ = ImportPoint(serverIdentity);
-        var result = new byte[347 + qrToken.Length];
-        "MimiWire-v1-Handshake"u8.CopyTo(result);
-        result[21] = 1;
+        var result = new byte[350 + qrSecret.Length];
+        "MimiWire-v2-Handshake"u8.CopyTo(result);
+        result[21] = 2;
         result[22] = (byte)mode;
-        clientNonce.CopyTo(result.AsSpan(23));
-        clientEphemeral.CopyTo(result.AsSpan(55));
-        clientIdentity.CopyTo(result.AsSpan(120));
-        serverNonce.CopyTo(result.AsSpan(185));
-        serverEphemeral.CopyTo(result.AsSpan(217));
-        serverIdentity.CopyTo(result.AsSpan(282));
-        qrToken.CopyTo(result.AsSpan(347));
+        result[23] = (byte)transport;
+        BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(24), serverUdpPort);
+        clientNonce.CopyTo(result.AsSpan(26));
+        clientEphemeral.CopyTo(result.AsSpan(58));
+        clientIdentity.CopyTo(result.AsSpan(123));
+        serverNonce.CopyTo(result.AsSpan(188));
+        serverEphemeral.CopyTo(result.AsSpan(220));
+        serverIdentity.CopyTo(result.AsSpan(285));
+        qrSecret.CopyTo(result.AsSpan(350));
         return result;
     }
 
@@ -93,7 +121,7 @@ public static class ProtocolCrypto
     {
         if (hash.Length != 32)
             throw new ArgumentException("Expected a SHA-256 hash.", nameof(hash));
-        var domain = client ? "MimiWire-v1-ClientSig"u8 : "MimiWire-v1-ServerSig"u8;
+        var domain = client ? "MimiWire-v2-ClientSig"u8 : "MimiWire-v2-ServerSig"u8;
         var input = new byte[domain.Length + hash.Length];
         domain.CopyTo(input);
         hash.CopyTo(input.AsSpan(domain.Length));
@@ -105,7 +133,7 @@ public static class ProtocolCrypto
         if (secret.Length != 32 || hash.Length != 32)
             throw new CryptographicException("Invalid key schedule input.");
         var keys = new byte[72];
-        HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, keys, hash, "MimiWire-v1-Keys"u8);
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, keys, hash, "MimiWire-v2-Keys"u8);
         return keys;
     }
 
@@ -113,7 +141,7 @@ public static class ProtocolCrypto
     {
         if (hash.Length != 32)
             throw new ArgumentException("Expected a SHA-256 hash.", nameof(hash));
-        var suffix = "MimiWire-v1-SAS"u8;
+        var suffix = "MimiWire-v2-SAS"u8;
         Span<byte> input = stackalloc byte[32 + suffix.Length];
         hash.CopyTo(input);
         suffix.CopyTo(input[32..]);

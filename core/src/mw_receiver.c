@@ -627,7 +627,8 @@ int32_t mw_receiver_process(mw_receiver_t *rx, uint64_t now_us)
             break;
         media_packet *p = packet_at(rx, rx->next_seq);
         if (!p || !p->primary) {
-            int deadline_depth = target - 30 * 48;
+            bool tail_wait = !p && mw_seq_delta(rx->newest_seq, rx->next_seq) < 0;
+            int deadline_depth = tail_wait ? MW_BLOCK : target - 30 * 48;
             if (deadline_depth < MW_BLOCK)
                 deadline_depth = MW_BLOCK;
             if (rx->primed ? depth > deadline_depth :

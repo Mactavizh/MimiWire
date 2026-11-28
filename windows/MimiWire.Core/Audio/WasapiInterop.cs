@@ -25,6 +25,8 @@ internal struct PropVariant
 {
     [FieldOffset(0)] internal ushort Type;
     [FieldOffset(8)] internal nint String;
+    [FieldOffset(8)] internal int BlobSize;
+    [FieldOffset(16)] internal nint BlobData;
 }
 
 [GeneratedComInterface]
@@ -122,6 +124,33 @@ internal unsafe partial interface IAudioRenderClient
 }
 
 [GeneratedComInterface]
+[Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317")]
+internal unsafe partial interface IAudioCaptureClient
+{
+    [PreserveSig] int GetBuffer(out float* buffer, out uint frames, out uint flags, nint position, nint qpc);
+    [PreserveSig] int ReleaseBuffer(uint frames);
+    [PreserveSig] int GetNextPacketSize(out uint frames);
+}
+
+[GeneratedComInterface]
+[Guid("41D949AB-9862-444A-80F6-C261334DA5EB")]
+internal partial interface IActivateAudioInterfaceCompletionHandler
+{
+    [PreserveSig] int ActivateCompleted(nint operation);
+}
+
+[GeneratedComInterface]
+[Guid("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90")]
+internal partial interface IAgileObject { }
+
+[GeneratedComInterface]
+[Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D")]
+internal partial interface IActivateAudioInterfaceAsyncOperation
+{
+    [PreserveSig] int GetActivateResult(out int result, out nint instance);
+}
+
+[GeneratedComInterface]
 [Guid("CD63314F-3FBA-4A1B-812C-EF96358728E7")]
 internal partial interface IAudioClock
 {
@@ -139,6 +168,7 @@ internal static unsafe partial class WasapiInterop
     internal const uint Active = 1;
     internal const uint InProc = 1;
     internal const int Render = 0;
+    internal const int Capture = 1;
     internal const int Multimedia = 1;
 
     [LibraryImport("ole32.dll")]

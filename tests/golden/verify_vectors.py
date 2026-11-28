@@ -1,4 +1,4 @@
-"""Verify the frozen MimiWire v1 fixtures. Requires Python 3.9+, cryptography and libopus.
+"""Verify the frozen MimiWire handshake v2 / framing v1 fixtures. Requires Python 3.9+, cryptography and libopus.
 Set MW_OPUS_LIBRARY to a shared-library path if libopus is outside the loader path.
 Run: python tests/golden/verify_vectors.py
 """
@@ -39,12 +39,31 @@ def hkdf(secret, salt):
     output = bytearray()
     block = b""
     for counter in range(1, 4):
-        block = hmac.digest(prk, block + b"MimiWire-v1-Keys" + bytes([counter]), "sha256")
+        block = hmac.digest(prk, block + b"MimiWire-v2-Keys" + bytes([counter]), "sha256")
         output.extend(block)
     return bytes(output[:72])
 
 
+def commit(params, opening):
+    return sha(b"MimiWire-v2-ClientCommit" + params + opening)
+
+
+def framed(body):
+    return struct.pack("<H", len(body)) + body
+
+
+def valid_signature(key, signature, label, digest):
+    r = int.from_bytes(signature[:32], "big")
+    s = int.from_bytes(signature[32:], "big")
+    try:
+        key.verify(utils.encode_dss_signature(r, s), label + digest, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        return False
+    return True
+
+
 def verify_handshake(hs):
+    check(hs["protocol_version"] == 2, "handshake version")
     public = {}
     for name in ("client_eph", "client_id", "server_eph", "server_id"):
         point = HEX(hs[name + "_pub_hex"])
@@ -66,32 +85,44 @@ def verify_handshake(hs):
     check([m["pairing_mode"] for m in hs["modes"]] == [0, 1, 2], "pairing modes")
     for m in hs["modes"]:
         mode = m["pairing_mode"]
-        token = HEX(m["qr_token_hex"])
-        check(len(token) == (16 if mode == 1 else 0), "QR token width")
-        transcript = b"MimiWire-v1-Handshake" + bytes([1, mode])
+        transport, port = m["transport_mode"], m["server_udp_port"]
+        check((transport == 0 and port == 0) or (transport == 1 and 1 <= port <= 65535),
+              "transport and UDP port")
+        params = bytes([2, mode, transport])
+        secret = HEX(m["qr_secret_hex"])
+        check(len(secret) == (32 if mode == 1 else 0), "QR secret width")
+        parts = []
         for side in ("client", "server"):
             nonce = HEX(m[side + "_nonce_hex"])
             check(len(nonce) == 32, "handshake nonce")
-            transcript += nonce + HEX(hs[side + "_eph_pub_hex"]) + HEX(hs[side + "_id_pub_hex"])
-        transcript += token
+            parts.append(nonce + HEX(hs[side + "_eph_pub_hex"]) + HEX(hs[side + "_id_pub_hex"]))
+        client, server = parts
+        commitment = commit(params, client)
+        check(hmac.compare_digest(commitment, HEX(m["client_commit_hex"])), "client commitment")
+        port_le = struct.pack("<H", port)
+        transcript = b"MimiWire-v2-Handshake" + params + port_le + client + server + secret
         digest = sha(transcript)
-        check(len(transcript) == 347 + len(token) and transcript.hex() == m["transcript_hex"],
-              "mode %d transcript" % mode)
+        check(len(transcript) == 350 + len(secret) and transcript.hex() == m["transcript_hex"],
+              f"mode {mode} transcript")
         check(digest.hex() == m["transcript_hash_hex"], "transcript hash")
+        labels = {"client": b"MimiWire-v2-ClientSig", "server": b"MimiWire-v2-ServerSig"}
         for side, other in (("client", "server"), ("server", "client")):
             sig = HEX(m[side + "_signature_hex"])
+            key = public[side + "_id"]
             check(len(sig) == 64, "P1363 signature size")
-            der = utils.encode_dss_signature(int.from_bytes(sig[:32], "big"),
-                                             int.from_bytes(sig[32:], "big"))
-            verifier = public[side + "_id"].verify
-            for role in (side, other):
-                message = ("MimiWire-v1-" + role.title() + "Sig").encode("ascii") + digest
-                try:
-                    verifier(der, message, ec.ECDSA(hashes.SHA256()))
-                except InvalidSignature:
-                    check(role != side, "valid identity signature rejected")
-                else:
-                    check(role == side, "reflected signature accepted")
+            check(valid_signature(key, sig, labels[side], digest), side + " signature")
+            check(not valid_signature(key, sig, labels[other], digest), "reflected signature")
+            if mode == 1:
+                wrong_secret_h = sha(transcript[:-1] + bytes([transcript[-1] ^ 1]))
+                check(not valid_signature(key, sig, labels[side], wrong_secret_h), "wrong QR secret")
+        messages = [b"\x01" + params + commitment, b"\x02\x00" + server + port_le,
+                    b"\x03" + client, b"\x04\x00" + HEX(m["server_signature_hex"]),
+                    b"\x05\x00" + HEX(m["client_signature_hex"]), b"\x06\x00"]
+        check([len(body) for body in messages] == [36, 166, 163, 66, 66, 2], "body lengths")
+        check([framed(body).hex() for body in messages] == m["messages_framed_hex"],
+              "length-prefixed handshake messages")
+        if mode == 1:
+            check(all(secret not in body for body in messages), "cleartext QR secret")
         okm = hkdf(secrets[0], digest)
         keys[mode] = []
         for direction, label in enumerate(("pc_to_phone", "phone_to_pc")):
@@ -100,9 +131,20 @@ def verify_handshake(hs):
             check(key.hex() == m[label + "_key_hex"] and salt.hex() == m[label + "_salt_hex"], label)
             keys[mode].append((key, salt))
         if mode == 2:
-            sas = sha(digest + b"MimiWire-v1-SAS")
+            sas = sha(digest + b"MimiWire-v2-SAS")
             num = (int.from_bytes(sas[:4], "big") & 0x7fffffff) % 1000000
             check(sas.hex() == m["sas_digest_hex"] and f"{num:06d}" == m["sas_code"], "SAS")
+    negative = hs["commit_mismatch"]
+    check(negative["pairing_mode"] == 2, "commit mismatch mode")
+    sas_mode = hs["modes"][2]
+    original = HEX(sas_mode["messages_framed_hex"][2])
+    reveal = HEX(negative["reveal_framed_hex"])
+    check(len(reveal) == 165 and reveal[:3] == original[:3] and reveal[4:] == original[4:]
+          and reveal[3] == (original[3] ^ 1), "commit mismatch reveal")
+    params = bytes([2, 2, sas_mode["transport_mode"]])
+    matches = hmac.compare_digest(commit(params, reveal[3:]), HEX(sas_mode["client_commit_hex"]))
+    check(not matches and framed(bytes([4, 5])).hex() == negative["response_framed_hex"],
+          "commit mismatch must return HS_SERVER_AUTH(ERR_COMMIT)")
     return keys
 
 
@@ -355,28 +397,36 @@ def verify_opus(v):
 
 def main():
     v = json.loads(Path(__file__).with_name("protocol_vectors.json").read_text(encoding="utf-8"))
-    check(v["format_version"] == 1 and v["frame_pairing_mode"] == 2, "fixture version")
+    check(v["format_version"] == 2 and v["frame_pairing_mode"] == 2, "fixture version")
     counts = {"frames": 14, "invalid_media": 23, "nonce_cases": 7, "datagrams": 3,
               "stream_framing": 9, "tamper": 3}
     for group, count in counts.items():
         check(len(v[group]) == count, group + " inventory")
     check(len(v["replay"]["steps"]) == 9, "replay inventory")
+    check(len(v["opus_interop"]["packets_hex"]) == 18, "Opus packet inventory")
     keys = verify_handshake(v["handshake"])[v["frame_pairing_mode"]]
     frames = verify_frames(v, keys)
     for n in v["nonce_cases"]:
         d = n["direction"]
         check(nonce(keys[d][1], d, n, n["seq_wrap_epoch"]).hex() == n["nonce_hex"], "nonce fields")
+    opus_frame = wire(frames["opus"])
+    malformed = {"short_header": opus_frame[:15], "truncated_tag": opus_frame[:-1],
+                 "trailing_byte": opus_frame + b"\x00"}
+    check({case["id"] for case in v["datagrams"]} == set(malformed), "datagram inventory")
     for case in v["datagrams"]:
-        check(not datagram_size_ok(HEX(case["wire_hex"])) and case["result"] == "bad_size", case["id"])
+        data = HEX(case["wire_hex"])
+        check(data == malformed[case["id"]] and not datagram_size_ok(data)
+              and case["result"] == "bad_size", case["id"])
     for case in v["stream_framing"]:
         verify_stream(case, frames, keys)
     verify_replay(v["replay"], frames, keys)
     version, snr = verify_opus(v["opus_interop"])
-    print(f"PASS: 3 handshake modes, {len(frames)} authenticated frames, "
+    print(f"PASS: handshake v2, 3 modes, 18 framed handshake messages, commit mismatch, "
+          f"QR fingerprint and secret binding, {len(frames)} authenticated frames, "
           f"{len(v['nonce_cases'])} nonce cases, {len(v['invalid_media'])} invalid media, "
           f"{len(v['datagrams'])} invalid datagrams, {len(v['stream_framing'])} framing cases, "
           f"{len(v['tamper'])} tamper cases, {len(v['replay']['steps'])} replay steps.")
-    print(f"Opus: {version}, left {snr[0]:.2f} dB, right {snr[1]:.2f} dB.")
+    print(f"Opus: 18 packets, {version}, left {snr[0]:.2f} dB, right {snr[1]:.2f} dB.")
 
 
 if __name__ == "__main__":

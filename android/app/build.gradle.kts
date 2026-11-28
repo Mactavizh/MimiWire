@@ -48,4 +48,5 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     testImplementation("junit:junit:4.13.2")
     implementation("com.google.code.gson:gson:2.11.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

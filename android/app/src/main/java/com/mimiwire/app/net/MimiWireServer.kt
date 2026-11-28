@@ -1,5 +1,9 @@
 package com.mimiwire.app.net
 
+import com.mimiwire.app.audio.PlaybackEngine
+import com.mimiwire.app.audio.DEFAULT_BITRATE_KBPS
+import com.mimiwire.app.audio.StreamAudioConfig
+import com.mimiwire.app.audio.StreamFormat
 import com.mimiwire.app.crypto.HandshakeResult
 import com.mimiwire.app.crypto.HandshakeServer
 import com.mimiwire.app.crypto.IdentityStore
@@ -27,6 +31,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -40,17 +45,31 @@ private const val AUDIO_DEADLINE_US = 30_000L
 private const val LINK_TIMEOUT_US = 15_000_000L
 private const val AUDIO_CAPACITY = 16
 private const val CONTROL_CAPACITY = 32
-internal const val BITRATE_KBPS = 160
+internal const val BITRATE_KBPS = DEFAULT_BITRATE_KBPS
 
 internal fun monotonicUs(): Long = TimeUnit.NANOSECONDS.toMicros(System.nanoTime())
 internal fun control(op: String): JSONObject = JSONObject().put("v", 1).put("op", op)
 private fun capabilities() = JSONArray(listOf("opus", "pcm16", "red"))
+private fun configJson(op: String, streamId: Int, config: StreamAudioConfig) =
+    control(op).put("stream_id", streamId).put("codec", config.codec).put("mode", config.opusApp)
+        .put("frame_ms", config.frameMs).put("bitrate_kbps", config.bitrateKbps).put("red_depth", config.redDepth)
+
+private fun JSONObject.audioConfig(): StreamAudioConfig? {
+    return StreamAudioConfig(
+        opt("codec") as? String ?: return null,
+        opt("mode") as? String ?: return null,
+        opt("frame_ms") as? Int ?: return null,
+        opt("bitrate_kbps") as? Int ?: return null,
+        opt("red_depth") as? Int ?: return null,
+    )
+}
 
 internal data class ShareStatus(
     val generation: Long?,
     val state: String,
     val detail: String = "",
     val stopReason: String = "user_stop",
+    val notifyStop: Boolean = true,
 )
 
 internal data class LinkInfo(
@@ -84,6 +103,9 @@ internal class MimiWireServer(
     private val onLanStreaming: (Boolean) -> Unit,
     private val onFailure: (String) -> Unit,
     private val onPeerStreamStop: (Int, String) -> Unit = { _, _ -> },
+    private val authorizeSas: () -> Boolean,
+    private val onMicRequest: (Boolean, String, () -> Boolean) -> Unit,
+    private val onPlaybackChanged: () -> Unit,
 ) : Closeable {
     private val guard = Any()
     private val closed = AtomicBoolean()
@@ -94,9 +116,24 @@ internal class MimiWireServer(
     private var handshakeDeadline = 0L
     private var sas: SasChallenge? = null
     private var session: Session? = null
-    private var share = ShareStatus(null, "stopped")
-    @Volatile var streamTarget: StreamTarget? = null
+    private val shares = Array(4) { ShareStatus(null, "stopped") }
+    private val highestGeneration = LongArray(4)
+    private val retiredGeneration = LongArray(4)
+    @Volatile var streamTarget1: StreamTarget? = null
         private set
+    @Volatile var streamTarget3: StreamTarget? = null
+        private set
+    @Volatile var playbackEngine: PlaybackEngine? = null
+        private set
+    @Volatile var playbackState = "stopped"
+        private set
+    private var lanStreaming = false
+
+    fun streamTarget(streamId: Int) = when (streamId) {
+        1 -> streamTarget1
+        3 -> streamTarget3
+        else -> null
+    }
 
     fun start() {
         check(!closed.get())
@@ -186,6 +223,8 @@ internal class MimiWireServer(
             socket.soTimeout = 5_000
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
+            val expectedTransport = if (socket.inetAddress.isLoopbackAddress)
+                TransportMode.STREAM_MULTIPLEX else TransportMode.LAN_SPLIT_UDP
             val handshake = HandshakeServer(identity, qr, UDP_PORT, { challenge ->
                 synchronized(guard) {
                     if (pending === socket && !closed.get()) {
@@ -196,13 +235,10 @@ internal class MimiWireServer(
                         challenge?.resolve(false)
                     }
                 }
-            })
-            val result = handshake.run(input, output, { socket.soTimeout = it }) { fingerprint ->
+            }, authorizeSas = authorizeSas, allowedTransport = expectedTransport)
+            val result = handshake.run(input, output, { socket.soTimeout = it }) { commit ->
                 synchronized(guard) {
-                    if (pending !== socket || socket.isClosed || closed.get()) false else {
-                        if (fingerprint != null) identity.pair(fingerprint)
-                        true
-                    }
+                    if (pending !== socket || socket.isClosed || closed.get()) null else commit()
                 }
             } ?: return
             socket.soTimeout = 15_000
@@ -236,14 +272,22 @@ internal class MimiWireServer(
         } finally {
             connected?.close()
             runCatching { socket.close() }
-            synchronized(guard) {
+            val playbackToClose = synchronized(guard) {
                 if (pending === socket) {
                     pending = null
+                    val stopped = session?.detachPlayback()
                     session = null
-                    setTarget(null)
+                    for (id in intArrayOf(1, 3)) {
+                        val gen = maxOf(highestGeneration[id], shares[id].generation ?: 0L, streamTarget(id)?.generation ?: 0L)
+                        if (gen > retiredGeneration[id]) retiredGeneration[id] = gen
+                        setTarget(id, null)
+                        shares[id] = ShareStatus(null, "stopped", "disconnected", "disconnected", notifyStop = false)
+                    }
                     if (!closed.get()) onLink(LinkInfo("Disconnected"))
-                }
+                    stopped
+                } else null
             }
+            playbackToClose?.close()
         }
     }
 
@@ -266,10 +310,32 @@ internal class MimiWireServer(
         }
     }
 
-    fun updateShare(status: ShareStatus) = synchronized(guard) {
-        if (share != status) {
-            share = status
-            session?.applyShare(status)
+    fun registerCaptureGeneration(streamId: Int, generation: Long) = synchronized(guard) {
+        require(streamId == 1 || streamId == 3)
+        if (generation > highestGeneration[streamId]) highestGeneration[streamId] = generation
+    }
+
+    fun updateShare(status: ShareStatus, streamId: Int = 1, force: Boolean = false) = synchronized(guard) {
+        require(streamId == 1 || streamId == 3)
+        if (status.generation != null) {
+            if (status.generation <= retiredGeneration[streamId]) return
+            if (status.generation > highestGeneration[streamId]) highestGeneration[streamId] = status.generation
+        }
+        if (shares[streamId] != status || force) {
+            shares[streamId] = status
+            session?.applyShare(streamId, status, force)
+        }
+    }
+
+    fun proposeStreamConfig(streamId: Int, config: StreamAudioConfig) = synchronized(guard) {
+        session?.propose(streamId, config, local = true)
+    }
+
+    fun sendStreamStop(streamId: Int, reason: String) {
+        require(streamId == 2)
+        val engine = synchronized(guard) { session?.detachPlayback(reason) }
+        if (engine != null) {
+            thread(name = "mw-rx-close", isDaemon = true) { runCatching { engine.close() } }
         }
     }
 
@@ -291,40 +357,61 @@ internal class MimiWireServer(
         active?.keepalive()
     }
 
-    fun stats(): LinkStats? = synchronized(guard) { session?.stats() }
+    fun stats(streamId: Int = 1): LinkStats? = synchronized(guard) { session?.stats(streamId) }
 
-    private fun setTarget(target: StreamTarget?) {
-        val wasLan = streamTarget?.link == LinkFraming.UDP
-        streamTarget = target
-        val isLan = target?.link == LinkFraming.UDP
-        if (wasLan != isLan) onLanStreaming(isLan)
+    private fun setTarget(streamId: Int, target: StreamTarget?) {
+        if (streamId == 1) streamTarget1 = target else streamTarget3 = target
+        updateLanStreaming()
+    }
+
+    private fun updateLanStreaming() {
+        val isLan = session?.mode == TransportMode.LAN_SPLIT_UDP &&
+            (streamTarget1 != null || streamTarget3 != null || playbackEngine != null)
+        if (isLan != lanStreaming) {
+            lanStreaming = isLan
+            onLanStreaming(isLan)
+        }
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        synchronized(guard) {
+        val playbackToClose = synchronized(guard) {
             sas?.resolve(false)
             sas = null
             onSas(null)
             acceptor?.close()
             discovery?.close()
             media?.close()
+            val stopped = session?.detachPlayback()
             session?.close()
             pending?.close()
-            setTarget(null)
+            setTarget(1, null)
+            setTarget(3, null)
+            stopped
         }
+        playbackToClose?.close()
     }
 
     internal class StreamTarget internal constructor(
+        val streamId: Int,
         val generation: Long,
-        val epoch: Int,
+        initialFormat: StreamFormat,
         val link: LinkFraming,
         private val reserve: () -> Long,
         private val send: (Long, ByteArray, ByteArray, Long) -> Unit,
+        private val ack: (StreamFormat) -> Unit,
+        private val reject: () -> Unit,
     ) {
+        private val proposals = ArrayBlockingQueue<StreamAudioConfig>(16)
+        @Volatile var format = initialFormat
         fun reserveSequence() = reserve()
         fun send(sequence: Long, header: ByteArray, payload: ByteArray, capturedUs: Long) =
             send.invoke(sequence, header, payload, capturedUs + AUDIO_DEADLINE_US)
+
+        fun pollProposal(): StreamAudioConfig? = proposals.poll()
+        fun offerProposal(config: StreamAudioConfig) = proposals.offer(config)
+        fun acknowledge(next: StreamFormat) = ack(next)
+        fun rejectConfig() = reject()
     }
 
     private inner class Session(
@@ -341,22 +428,18 @@ internal class MimiWireServer(
         private val rxGuard = Any()
         private val txGuard = Any()
         private val nextControl = AtomicLong()
-        private val nextAudio = AtomicLong()
-        private val sent = AtomicLong()
-        private val expired = AtomicLong()
-        private val queueDrops = AtomicLong()
+        private val outbound = Array(4) { OutboundStats() }
         private val authFailures = AtomicLong()
         private val replayDrops = AtomicLong()
         private val rtt = AtomicLong(-1)
-        private val writes = WriteStats()
         private val queue = StreamQueue()
         @Volatile private var lastRx = monotonicUs()
         @Volatile private var pingId = -1L
         @Volatile private var peer: String? = null
         @Volatile private var endpoint: InetSocketAddress? = null
-        @Volatile private var target: StreamTarget? = null
-        @Volatile private var epoch = 255
-        private var advertised: ShareStatus? = null
+        private val framing = if (mode == TransportMode.LAN_SPLIT_UDP) LinkFraming.UDP else LinkFraming.STREAM
+        private val advertised = arrayOfNulls<ShareStatus>(4)
+        private val lastFormats = Array(4) { StreamFormat(StreamAudioConfig.forLink(framing), 0) }
 
         fun start() {
             sendJson(control("hello").put("device_id", identity.identity.id).put("device_name", deviceName)
@@ -369,10 +452,11 @@ internal class MimiWireServer(
                 val output = socket.getOutputStream()
                 while (!closed.get()) {
                     val frame = queue.take() ?: break
-                    if (frame.audioTarget != null && target !== frame.audioTarget) continue
+                    val target = frame.audioTarget
+                    if (target != null && streamTarget(target.streamId) !== target) continue
                     val now = monotonicUs()
                     if (now > frame.deadlineUs) {
-                        recordExpiry(now)
+                        if (target != null) outbound[target.streamId].recordExpiry(now)
                         continue
                     }
                     if (frame.udpDestination != null) {
@@ -380,23 +464,21 @@ internal class MimiWireServer(
                     } else {
                         output.write(frame.bytes)
                     }
-                    writes.recordWrite(monotonicUs() - now)
-                    if (frame.audioTarget != null) sent.incrementAndGet()
+                    if (target != null) {
+                        val stats = outbound[target.streamId]
+                        stats.writes.recordWrite(monotonicUs() - now)
+                        stats.sent.incrementAndGet()
+                    }
                 }
             } catch (_: Exception) {
                 close()
             }
         }
 
-        private fun recordExpiry(now: Long) {
-            expired.incrementAndGet()
-            writes.recordExpiry(now)
-        }
-
         private fun reserve(counter: AtomicLong): Long {
             val number = counter.getAndIncrement()
             if (number > LAST_SEQUENCE) {
-                close()
+                socket.close()
                 throw IOException("MimiWire sequence exhausted")
             }
             return number
@@ -404,95 +486,92 @@ internal class MimiWireServer(
 
         private fun sendJson(json: JSONObject) = sendControl(WireHeader.JSON, json.toString().toByteArray(), null)
 
-        private fun sendControl(type: Int, payload: ByteArray, destination: InetSocketAddress?) {
-            val wire = synchronized(txGuard) {
+        private fun sendControl(
+            type: Int, payload: ByteArray, destination: InetSocketAddress?,
+            expectedTarget: StreamTarget? = null, onQueued: () -> Unit = {},
+        ) {
+            val accepted = synchronized(txGuard) {
                 if (closed.get()) return
+                if (expectedTarget != null && streamTarget(expectedTarget.streamId) !== expectedTarget) return
                 val number = reserve(nextControl)
                 val header = WireHeader(type, 0, 0, 0, number.toInt(), 0, payload.size, 0)
-                ProtocolCrypto.seal(keys.phoneToPc, 1, (number ushr 32).toInt(), header.bytes(),
+                val wire = ProtocolCrypto.seal(keys.phoneToPc, 1, (number ushr 32).toInt(), header.bytes(),
                     payload, prefixed = destination == null)
+                queue.control(wire, destination).also { if (it) onQueued() }
             }
-            if (!queue.control(wire, destination)) close()
+            if (!accepted) close()
         }
 
         private fun sendAudio(
             stream: StreamTarget, number: Long, header: ByteArray, payload: ByteArray, deadline: Long,
         ) {
-            if (closed.get() || target !== stream) return
+            if (closed.get() || streamTarget(stream.streamId) !== stream) return
+            val stats = outbound[stream.streamId]
             val now = monotonicUs()
             if (now > deadline) {
-                recordExpiry(now)
+                stats.recordExpiry(now)
                 return
             }
             val tcp = stream.link == LinkFraming.STREAM
             val wire = synchronized(txGuard) {
-                if (closed.get() || target !== stream) return
+                if (closed.get() || streamTarget(stream.streamId) !== stream) return
                 ProtocolCrypto.seal(keys.phoneToPc, 1, (number ushr 32).toInt(), header, payload, prefixed = tcp)
             }
-            if (tcp) {
-                if (!queue.audio(wire, deadline, stream)) queueDrops.incrementAndGet()
-                return
-            }
-            val destination = endpoint ?: return
-            if (target !== stream) return
-            val writeAt = monotonicUs()
-            if (writeAt > deadline) {
-                recordExpiry(writeAt)
-                return
-            }
-            try {
-                udp.send(DatagramPacket(wire, wire.size, destination))
-                sent.incrementAndGet()
-                writes.recordWrite(monotonicUs() - writeAt)
-            } catch (_: IOException) {
-                close()
-            }
+            val destination = if (tcp) null else endpoint ?: return
+            if (!queue.audio(wire, deadline, stream, destination)) stats.queueDrops.incrementAndGet()
         }
 
-        fun applyShare(status: ShareStatus) {
+        fun applyShare(streamId: Int, status: ShareStatus, force: Boolean = false) {
             if (peer == null || closed.get()) return
             if (mode == TransportMode.LAN_SPLIT_UDP && endpoint == null && status.generation != null) return
-            if (status == advertised) return
-            val previous = target
+            if (!force && status == advertised[streamId]) return
+            val previous = streamTarget(streamId)
             val generation = status.generation
             if (previous != null && previous.generation != generation) {
-                target = null
-                setTarget(null)
-                queue.clearAudio()
-                if (status.state != "waiting_auth" && status.stopReason != "endpoint_lost") {
-                    sendJson(control("stream_stop").put("stream_id", 1).put("reason", status.stopReason))
+                synchronized(txGuard) {
+                    lastFormats[streamId] = previous.format
+                    setTarget(streamId, null)
+                    queue.clearAudio(previous)
+                }
+                if (status.state != "waiting_auth" && status.notifyStop) {
+                    sendJson(control("stream_stop").put("stream_id", streamId).put("reason", status.stopReason))
                 }
             }
-            if (generation != null && target == null) {
-                epoch = (epoch + 1) and 255
-                val link = if (mode == TransportMode.LAN_SPLIT_UDP) LinkFraming.UDP else LinkFraming.STREAM
-                sendJson(control("stream_start").put("stream_id", 1).put("cfg_epoch", epoch).put("codec", "opus")
-                    .put("sample_rate", 48_000).put("channels", 2).put("frame_ms", 10)
-                    .put("bitrate_kbps", BITRATE_KBPS).put("red_depth", if (link == LinkFraming.UDP) 1 else 0)
-                    .put("mode", "audio"))
-                sendState(status)
+            if (generation != null && streamTarget(streamId) == null) {
+                val format = lastFormats[streamId]
+                sendJson(configJson("stream_start", streamId, format.config).put("cfg_epoch", format.epoch)
+                    .put("sample_rate", 48_000).put("channels", 2))
+                sendState(streamId, status)
                 lateinit var stream: StreamTarget
-                stream = StreamTarget(generation, epoch, link, { reserve(nextAudio) }) { seq, header, payload, deadline ->
-                    sendAudio(stream, seq, header, payload, deadline)
-                }
+                stream = StreamTarget(streamId, generation, format, framing,
+                    reserve = { reserve(outbound[streamId].nextSequence) },
+                    send = { seq, header, payload, deadline -> sendAudio(stream, seq, header, payload, deadline) },
+                    ack = { next ->
+                        val ack = configJson("config_ack", streamId, next.config).put("cfg_epoch", next.epoch)
+                        sendControl(WireHeader.JSON, ack.toString().toByteArray(), null, stream) { stream.format = next }
+                    },
+                    reject = { if (streamTarget(streamId) === stream) configError(streamId) },
+                )
                 if (!closed.get()) {
-                    target = stream
-                    setTarget(stream)
+                    setTarget(streamId, stream)
                 }
             } else {
-                sendState(status)
+                sendState(streamId, status)
             }
-            advertised = status
+            advertised[streamId] = status
         }
 
-        private fun sendState(status: ShareStatus) {
-            sendJson(control("stream_state").put("stream_id", 1).put("state", status.state).put("detail", status.detail))
+        private fun sendState(streamId: Int, status: ShareStatus) {
+            sendJson(control("stream_state").put("stream_id", streamId).put("state", status.state).put("detail", status.detail))
         }
 
         fun receive(wire: ByteArray, framing: LinkFraming, from: InetSocketAddress?) {
             val header = WireHeader.read(wire)
             if (header.stream !in windows.indices) return
-            if (from != null && (peer == null || header.type !in WireHeader.PING..WireHeader.PONG)) return
+            val audio = header.type == WireHeader.OPUS || header.type == WireHeader.PCM
+            if (audio && (header.stream != 2 || (from != null) != (this.framing == LinkFraming.UDP))) return
+            if (from != null && (peer == null ||
+                    (audio && from != endpoint) || (!audio && header.type !in WireHeader.PING..WireHeader.PONG))) return
             val payload = synchronized(rxGuard) {
                 if (closed.get()) return
                 val window = windows[header.stream]
@@ -524,7 +603,8 @@ internal class MimiWireServer(
                     peer = name.take(100)
                     lastRx = received
                     notifyLink()
-                    applyShare(share)
+                    applyShare(1, shares[1])
+                    applyShare(3, shares[3])
                 }
                 return
             }
@@ -538,7 +618,8 @@ internal class MimiWireServer(
                             if (session !== this || closed.get()) return
                             endpoint = from
                             notifyLink()
-                            applyShare(share)
+                            applyShare(1, shares[1])
+                            applyShare(3, shares[3])
                         }
                     }
                 }
@@ -546,23 +627,133 @@ internal class MimiWireServer(
                     val sentAt = payload.le64(0)
                     if (sentAt == pingId && received >= sentAt) rtt.set(received - sentAt)
                 }
-                WireHeader.JSON -> {
-                    val message = JSONObject(payload.toString(Charsets.UTF_8))
-                    when (val op = message.optString("op")) {
-                        "stream_stop" -> {
-                            val streamId = message.optInt("stream_id", -1)
-                            val reason = message.optString("reason", "peer_stop").take(64)
-                            if (streamId == 1) {
-                                val isActive = synchronized(guard) { session === this && !closed.get() }
-                                if (isActive) onPeerStreamStop(streamId, reason)
-                            }
-                        }
-                        "stream_start", "config_propose" -> sendJson(control("error")
-                            .put("code", "unsupported_operation").put("message", "$op is unavailable on this listener")
-                            .put("recoverable", true))
-                    }
+                WireHeader.JSON -> handleControl(JSONObject(payload.toString(Charsets.UTF_8)))
+                WireHeader.OPUS, WireHeader.PCM -> {
+                    val playback = playbackEngine
+                    if (!closed.get()) playback?.offer(header, wire, payload, received)
                 }
             }
+        }
+
+        private fun handleControl(message: JSONObject) {
+            val playbackToClose = synchronized(guard) {
+                if (session !== this || closed.get()) return@synchronized null
+                val streamId = message.opt("stream_id") as? Int ?: return@synchronized null
+                var detached: PlaybackEngine? = null
+                when (message.opt("op")) {
+                    "stream_request" -> if (streamId == 3) {
+                        val enabled = message.opt("enabled") as? Boolean
+                        val rawProcessing = message.opt("mic_processing")
+                        val processing = when {
+                            rawProcessing is String && rawProcessing in setOf("voice", "raw") -> rawProcessing
+                            enabled == false && (rawProcessing == null || rawProcessing === JSONObject.NULL) -> "voice"
+                            else -> null
+                        }
+                        if (enabled == null || processing == null) {
+                            controlError(streamId, "invalid_stream_request", "Expected enabled and mic_processing")
+                        } else {
+                            onMicRequest(enabled, processing) { !closed.get() }
+                        }
+                    }
+                    "stream_start" -> if (streamId == 2) {
+                        val format = message.playbackFormat()
+                        if (format == null || message.opt("sample_rate") != 48_000 || message.opt("channels") != 2) {
+                            configError(streamId)
+                        } else {
+                            detached = startPlayback(format)
+                        }
+                    }
+                    "stream_stop" -> {
+                        val reason = message.opt("reason") as? String ?: return@synchronized null
+                        when (streamId) {
+                            1, 3 -> onPeerStreamStop(streamId, reason.take(64))
+                            2 -> detached = detachPlayback()
+                        }
+                    }
+                    "stream_state" -> if (streamId == 2) {
+                        when (val state = message.opt("state")) {
+                            "stopped" -> detached = detachPlayback()
+                            "waiting_auth", "capturing_silent", "active" -> {
+                                playbackState = state as String
+                                onPlaybackChanged()
+                            }
+                        }
+                    }
+                    "config_propose" -> propose(streamId, message.audioConfig(), local = false)
+                    "config_ack" -> if (streamId == 2) {
+                        val engine = playbackEngine ?: return@synchronized null
+                        val next = message.playbackFormat()
+                        val current = engine.format
+                        if (next == null || (next.config.codec != current.config.codec &&
+                                next.epoch != ((current.epoch + 1) and 255)) ||
+                            (next.config.codec == current.config.codec && next.epoch != current.epoch)) {
+                            configError(streamId)
+                        } else {
+                            engine.bind(next)
+                            onPlaybackChanged()
+                        }
+                    }
+                }
+                detached
+            }
+            playbackToClose?.close()
+        }
+
+        fun propose(streamId: Int, config: StreamAudioConfig?, local: Boolean) {
+            if (config == null || !config.supportedOn(framing)) {
+                configError(streamId)
+                return
+            }
+            if (streamId == 2 && local && playbackEngine != null) {
+                sendJson(configJson("config_propose", streamId, config))
+                return
+            }
+            if (streamTarget(streamId)?.offerProposal(config) == true) return
+            controlError(streamId, "config_unavailable", "No Android sender for this proposal or sender busy")
+        }
+
+        private fun JSONObject.playbackFormat(): StreamFormat? {
+            val config = audioConfig()?.takeIf { it.supportedOn(framing) } ?: return null
+            val epoch = opt("cfg_epoch") as? Int ?: return null
+            return if (epoch in 0..255) StreamFormat(config, epoch) else null
+        }
+
+        private fun configError(streamId: Int) =
+            controlError(streamId, "unsupported_config", "Unsupported stream configuration")
+
+        private fun controlError(streamId: Int, code: String, message: String) =
+            sendJson(control("error").put("stream_id", streamId).put("code", code)
+                .put("message", message).put("recoverable", true))
+
+        private fun startPlayback(format: StreamFormat): PlaybackEngine? {
+            val previous = detachPlayback()
+            var engine: PlaybackEngine? = null
+            try {
+                engine = PlaybackEngine(format)
+                engine.start()
+                playbackEngine = engine
+                playbackState = "active"
+                updateLanStreaming()
+                onPlaybackChanged()
+            } catch (error: Exception) {
+                engine?.close()
+                controlError(2, "playback_unavailable", error.message ?: "AudioTrack unavailable")
+            } catch (_: LinkageError) {
+                engine?.close()
+                controlError(2, "playback_unavailable", "Native receiver unavailable")
+            }
+            return previous
+        }
+
+        fun detachPlayback(reason: String? = null): PlaybackEngine? {
+            val engine = playbackEngine
+            val changed = engine != null || playbackState != "stopped"
+            playbackEngine = null
+            playbackState = "stopped"
+            if (reason != null && changed) sendJson(control("stream_stop").put("stream_id", 2).put("reason", reason))
+            if (changed) onPlaybackChanged()
+            updateLanStreaming()
+            return engine
         }
 
         private fun notifyLink() = onLink(LinkInfo("Connected", peer, mode, endpoint != null))
@@ -580,12 +771,16 @@ internal class MimiWireServer(
             }
         }
 
-        fun stats() = LinkStats(id, mode, epoch, rtt.get(), sent.get(), expired.get(), queueDrops.get(),
-            writes.p99Ms(), authFailures.get(), replayDrops.get(), writes.degraded(monotonicUs()))
+        fun stats(streamId: Int): LinkStats {
+            val stats = outbound[streamId]
+            val epoch = if (streamId == 2) playbackEngine?.format?.epoch else streamTarget(streamId)?.format?.epoch
+            return LinkStats(id, mode, epoch ?: lastFormats[streamId].epoch, rtt.get(), stats.sent.get(),
+                stats.expired.get(), stats.queueDrops.get(), stats.writes.p99Ms(), authFailures.get(),
+                replayDrops.get(), outbound.any { it.writes.degraded(monotonicUs()) })
+        }
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            target = null
             queue.close()
             runCatching { socket.close() }
             synchronized(rxGuard) {
@@ -594,6 +789,19 @@ internal class MimiWireServer(
                 }
             }
         }
+    }
+}
+
+private class OutboundStats {
+    val nextSequence = AtomicLong()
+    val sent = AtomicLong()
+    val expired = AtomicLong()
+    val queueDrops = AtomicLong()
+    val writes = WriteStats()
+
+    fun recordExpiry(now: Long) {
+        expired.incrementAndGet()
+        writes.recordExpiry(now)
     }
 }
 
@@ -616,19 +824,22 @@ private class StreamQueue {
         true
     }
 
-    fun audio(bytes: ByteArray, deadline: Long, target: MimiWireServer.StreamTarget) = synchronized(monitor) {
-        if (closed || audio.size == AUDIO_CAPACITY) return false
-        audio.addLast(QueuedFrame(bytes, deadline, target))
-        monitor.notify()
-        true
-    }
+    fun audio(bytes: ByteArray, deadline: Long, target: MimiWireServer.StreamTarget, destination: InetSocketAddress?) =
+        synchronized(monitor) {
+            if (closed || audio.size == AUDIO_CAPACITY) return false
+            audio.addLast(QueuedFrame(bytes, deadline, target, destination))
+            monitor.notify()
+            true
+        }
 
     fun take(): QueuedFrame? = synchronized(monitor) {
         while (!closed && controls.isEmpty() && audio.isEmpty()) monitor.wait()
         if (closed) null else controls.pollFirst() ?: audio.pollFirst()
     }
 
-    fun clearAudio() = synchronized(monitor) { audio.clear() }
+    fun clearAudio(target: MimiWireServer.StreamTarget) = synchronized(monitor) {
+        audio.removeIf { it.audioTarget === target }
+    }
 
     fun close() = synchronized(monitor) {
         closed = true

@@ -26,6 +26,13 @@ class MainActivity : ComponentActivity() {
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (allowed) launchProjection() else cancelProjection()
     }
+    private var pendingMic: String? = null
+    private val micStartPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        val processing = pendingMic
+        pendingMic = null
+        if (allowed && processing != null) startMic(processing)
+        else if (!allowed) MimiWireRuntime.error("麦克风权限未授予，请在系统设置中开启")
+    }
     private val projectionConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val capture = pending ?: return@registerForActivityResult
         val grant = result.data
@@ -51,6 +58,7 @@ class MainActivity : ComponentActivity() {
             pending = CaptureRequest(it, savedInstanceState.getBoolean(Commands.EXCLUDE_SELF, true),
                 savedInstanceState.getBoolean(Commands.MUTE_PHONE))
         }
+        pendingMic = savedInstanceState?.getString(Commands.MIC_PROCESSING)
         MimiWireRuntime.readPreferences(this)
         setContent {
             MimiWireTheme {
@@ -80,6 +88,16 @@ class MainActivity : ComponentActivity() {
                         MimiWireRuntime.state.value = MimiWireRuntime.state.value.copy(excludeSelf = !enabled)
                     },
                     onQr = ::armQr,
+                    onMic = { enabled, processing ->
+                        if (!enabled) send(Commands.MIC_STOP)
+                        else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startMic(processing)
+                        else { pendingMic = processing; micStartPermission.launch(Manifest.permission.RECORD_AUDIO) }
+                    },
+                    onStream2Mute = MimiWireRuntime::setStream2Muted,
+                    onStream2Stop = { send(Commands.STREAM2_STOP) },
+                    onPreset = { id, config -> send(Commands.CONFIG_PROPOSE, bundleOf(
+                        "stream_id" to id, "codec" to config.codec, "mode" to config.opusApp,
+                        "frame_ms" to config.frameMs, "bitrate_kbps" to config.bitrateKbps, "red_depth" to config.redDepth)) },
                     onForgetPeers = { send(Commands.FORGET_PEERS) },
                 )
             }
@@ -99,6 +117,7 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(Commands.EXCLUDE_SELF, it.excludeSelf)
             outState.putBoolean(Commands.MUTE_PHONE, it.mute)
         }
+        pendingMic?.let { outState.putString(Commands.MIC_PROCESSING, it) }
         super.onSaveInstanceState(outState)
     }
 
@@ -153,10 +172,12 @@ class MainActivity : ComponentActivity() {
         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
-    private fun armQr(@Suppress("UNUSED_PARAMETER") text: String): Boolean {
-        // First-use QR pairing is deferred to Phase 2 (mutual-authentication v2 handshake).
-        return false
+    private fun startMic(processing: String) {
+        send(Commands.MIC_START, bundleOf(Commands.SOURCE to Commands.MIC, Commands.MIC_PROCESSING to processing))
+        askForNotifications()
     }
+
+    private fun armQr(text: String) = send(Commands.ARM_QR, bundleOf(Commands.QR_JSON to text))
 
     private fun send(action: String, extras: Bundle? = null): Boolean {
         val started = MimiWireService.dispatch(this, action, extras)

@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
             closing = true;
             timer?.Stop();
             try { activeSasDialog?.Hide(); } catch (COMException) { }
+            CancelQrDialog();
             try { await session.DisposeAsync(); }
             catch { }
             finally
@@ -71,10 +72,12 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) => { timer?.Stop(); };
         Nav.SelectedItem = Nav.MenuItems[0];
         timer = DispatcherQueue.CreateTimer(); timer.Interval = TimeSpan.FromMilliseconds(1000.0 / 30); timer.Tick += Timer_Tick; timer.Start();
+        InitializeProfiles();
         ready = true;
         Root.Loaded += async (_, _) =>
         {
             await RefreshOutputs();
+            await RefreshMic();
             if (smoke)
             {
                 var delay = DispatcherQueue.CreateTimer(); delay.Interval = TimeSpan.FromSeconds(1.2); delay.IsRepeating = false;
@@ -85,8 +88,9 @@ public sealed partial class MainWindow : Window
     }
     private void Timer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
-        var s = session.GetSnapshot(); LeftMeter.Value = Math.Clamp(s.PeakL, 0, 1); RightMeter.Value = Math.Clamp(s.PeakR, 0, 1);
+        var s = session.GetSnapshot(); UpdatePhase2(s); LeftMeter.Value = Math.Clamp(s.PeakL, 0, 1); RightMeter.Value = Math.Clamp(s.PeakR, 0, 1);
         if (++ticks % 15 != 0) return;
+        UpdateRevokeButton(s);
         StatusText.Text = $"连接：{s.LinkState}    配对：{s.PairingState}    {s.ConnectedDevice?.DeviceName ?? "未连接设备"}    {(s.TransportKind == TransportKind.UsbAdb ? "USB ADB" : s.TransportKind == TransportKind.LanUdp ? "LAN Wi-Fi" : "—")}";
         ConnectionDetails.Text = $"RTT：{(s.RttMs is double r ? r.ToString("F1") : "—")} ms    缓冲水位：{s.ReceiverStats.ActualBufMs:F1} ms";
         AudioStatus.Text = DescribeAudio(s);
@@ -94,6 +98,8 @@ public sealed partial class MainWindow : Window
         double total = (double)x.RxPackets + x.PlcFrames;
         double plcPct = total > 0 ? x.PlcFrames * 100.0 / total : 0.0;
         Metrics.Text = $"RTT：{(s.RttMs is double rtt ? rtt.ToString("F1") : "—")} ms\n网络抖动：{x.JitterMs:F1} ms\n目标缓冲 / 实际水位：{x.TargetBufMs:F1} / {x.ActualBufMs:F1} ms\n时钟漂移：{x.DriftPpm:F1} ppm    重采样比：{x.ResampleRatio:F6}\n收包：{x.RxPackets}    晚包 / 丢包：{x.RxLatePackets} / {x.RxLostPackets}\nRED 恢复：{x.RedRecovered}    PLC 帧：{x.PlcFrames}（{plcPct:0.00}%）\n欠载 / 溢出：{x.Underruns} / {x.Overruns}\n认证失败 / 重放拦截：{s.AuthFailures} / {s.ReplaysDropped}";
+        var mic = s.MicReceiverStats;
+        Metrics.Text += $"\nStream 2：{s.PcSystem} · {s.PcAudioConfig}\nStream 3：{s.PhoneMic} · {s.PhoneMicConfig}\n麦克风收包 / 丢包 / 晚包：{mic.RxPackets} / {mic.RxLostPackets} / {mic.RxLatePackets}\n麦克风缓冲：{mic.ActualBufMs:F1} ms · 抖动：{mic.JitterMs:F1} ms · PLC：{mic.PlcFrames}\n发送过期丢弃：{s.TxDroppedExpired} · 写入阻塞 P99：{s.TxWriteBlockP99Ms:F1} ms";
         if (activeSasDialog is not null && (s.PairingState != PairingState.PairingPending || s.SasCode != activeSasCode))
         {
             try { activeSasDialog.Hide(); } catch (COMException) { }
@@ -144,7 +150,7 @@ public sealed partial class MainWindow : Window
             sasOpen = false;
         }
     }
-    private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args) { if (HomePage == null) return; var tag = (args.SelectedItem as NavigationViewItem)?.Tag?.ToString(); HomePage.Visibility = tag == "home" ? Visibility.Visible : Visibility.Collapsed; DiagnosticsPage.Visibility = tag == "diagnostics" ? Visibility.Visible : Visibility.Collapsed; SettingsPage.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed; }
+    private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args) { if (HomePage == null) return; var tag = (args.SelectedItem as NavigationViewItem)?.Tag?.ToString(); HomePage.Visibility = tag == "home" ? Visibility.Visible : Visibility.Collapsed; PresetsPage.Visibility = tag == "presets" ? Visibility.Visible : Visibility.Collapsed; DiagnosticsPage.Visibility = tag == "diagnostics" ? Visibility.Visible : Visibility.Collapsed; SettingsPage.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed; }
     private void Transport_Changed(object sender, SelectionChangedEventArgs e) { if (UsbPanel == null || LanPanel == null) return; UsbPanel.Visibility = Transport.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed; LanPanel.Visibility = Transport.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed; }
     private async void RefreshAdb_Click(object sender, RoutedEventArgs e) { try { adb = await session.ListAdbDevicesAsync(CancellationToken.None); AdbDevices.Items.Clear(); foreach (var d in adb) AdbDevices.Items.Add($"{d.Model ?? "设备"} · {d.Serial} · {d.State}"); if (adb.Count > 0) AdbDevices.SelectedIndex = 0; Message.Text = $"发现 {adb.Count} 个 ADB 设备"; } catch (Exception ex) { Message.Text = ex.Message; } }
     private async void Scan_Click(object sender, RoutedEventArgs e) { try { Message.Text = "正在扫描局域网…"; discovered = await session.DiscoverLanAsync(CancellationToken.None); LanDevices.Items.Clear(); foreach (var d in discovered) LanDevices.Items.Add($"{d.DeviceName} · {d.Host}:{d.TcpPort}"); Message.Text = $"发现 {discovered.Count} 台手机"; } catch (Exception ex) { Message.Text = ex.Message; } }
@@ -198,10 +204,6 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { Message.Text = ex.Message; }
     }
     private void Mute_Toggled(object sender, RoutedEventArgs e) { if (ready) session.SetLocalMuted(Mute.IsOn); }
-    private async Task UpdateConfig() { if (!ready) return; ushort target = Buffer.SelectedIndex switch { 1 => 20, 2 => 80, _ => 40 }; try { await session.UpdateReceiverConfigAsync(new MwReceiverConfig(target, 20, 120, (byte)(Adaptive.IsOn ? 1 : 0), (float)Gain.Value, 1)); } catch (Exception ex) { Message.Text = ex.Message; } }
-    private async void Config_Changed(object sender, SelectionChangedEventArgs e) => await UpdateConfig();
-    private async void Config_Toggled(object sender, RoutedEventArgs e) => await UpdateConfig();
-    private async void Gain_Changed(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e) => await UpdateConfig();
     private void OpenLogs_Click(object sender, RoutedEventArgs e) { try { Directory.CreateDirectory(Logs); Process.Start(new ProcessStartInfo("explorer.exe", Logs) { UseShellExecute = true }); } catch (Exception ex) { Message.Text = ex.Message; } }
 }
 

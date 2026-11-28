@@ -2,7 +2,7 @@ package com.mimiwire.app.audio
 
 import android.os.Process
 import com.mimiwire.app.crypto.LinkFraming
-import com.mimiwire.app.net.BITRATE_KBPS
+import com.mimiwire.app.crypto.WireHeader
 import com.mimiwire.app.net.MimiWireServer
 import com.mimiwire.app.net.monotonicUs
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,7 +14,29 @@ import kotlin.math.sqrt
 internal class CaptureMeter {
     @Volatile var peakLeft = 0f
     @Volatile var peakRight = 0f
+    @Volatile var rms = 0f
     @Volatile var silent = false
+    private var lastAudibleUs = monotonicUs()
+
+    fun measure(pcm: FloatArray, size: Int, nowUs: Long): Boolean {
+        var left = 0f
+        var right = 0f
+        var squares = 0.0
+        for (i in 0 until size step 2) {
+            val l = pcm[i]
+            val r = pcm[i + 1]
+            left = maxOf(left, abs(l))
+            right = maxOf(right, abs(r))
+            squares += l.toDouble() * l + r.toDouble() * r
+        }
+        peakLeft = left
+        peakRight = right
+        rms = sqrt(squares / size).toFloat()
+        val quiet = rms < 0.0002511886f
+        if (!quiet) lastAudibleUs = nowUs
+        silent = nowUs - lastAudibleUs >= 2_000_000
+        return quiet
+    }
 }
 
 internal class CaptureEngine(
@@ -22,23 +44,22 @@ internal class CaptureEngine(
     private val source: IAudioSource,
     private val server: MimiWireServer,
     val meter: CaptureMeter,
+    private val streamId: Int = 1,
     private val onStarted: () -> Unit,
     private val onError: (String) -> Unit,
 ) : AutoCloseable {
     private val active = AtomicBoolean(true)
     private val ring = PcmRing()
-    private lateinit var producer: Thread
-    private lateinit var processor: Thread
+    private val processor = thread(name = "mw-tx-dsp-$streamId", isDaemon = true, start = false) { process() }
+    private val producer = thread(name = "mw-tx-source-$streamId", isDaemon = true, start = false) { capture() }
 
     fun start() {
-        processor = thread(name = "mw-audio-dsp", isDaemon = true, start = false) { process() }
-        producer = thread(name = "mw-audio-source", isDaemon = true, start = false) { capture() }
         processor.start()
         producer.start()
     }
 
     private fun capture() {
-        val buffer = FloatArray(BLOCK_SAMPLES)
+        val buffer = FloatArray(CHUNK_FRAMES * 2)
         var position = 0
         var timestamp = 0L
         try {
@@ -48,6 +69,7 @@ internal class CaptureEngine(
             if (active.get()) onStarted()
             while (active.get()) {
                 val read = source.read(buffer, position, buffer.size - position)
+                check(read in 0..(buffer.size - position) && read % 2 == 0) { "Invalid PCM capture read" }
                 if (read == 0) {
                     LockSupport.parkNanos(1_000_000)
                     continue
@@ -55,7 +77,7 @@ internal class CaptureEngine(
                 position += read
                 if (position == buffer.size) {
                     if (active.get() && ring.offer(buffer, timestamp, monotonicUs())) LockSupport.unpark(processor)
-                    timestamp += BLOCK_FRAMES
+                    timestamp += CHUNK_FRAMES
                     position = 0
                 }
             }
@@ -68,10 +90,14 @@ internal class CaptureEngine(
 
     private fun process() {
         var encoder: CoreEncoder? = null
-        var encodedFor: MimiWireServer.StreamTarget? = null
+        var target: MimiWireServer.StreamTarget? = null
+        var format = StreamFormat(StreamAudioConfig.DEFAULT, 0)
+        var syncPending = false
+        var position = 0
+        var timestamp = 0L
+        val pcm = FloatArray(960 * 2)
         val header = ByteArray(16)
         val payload = ByteArray(LinkFraming.STREAM.maxPayload)
-        var lastAudibleUs = monotonicUs()
         try {
             while (active.get()) {
                 val block = ring.peek()
@@ -79,39 +105,58 @@ internal class CaptureEngine(
                     LockSupport.park()
                     continue
                 }
-                val pcm = block.pcm
-                var peakLeft = 0f
-                var peakRight = 0f
-                var squares = 0.0
-                for (i in pcm.indices step 2) {
-                    val left = clean(pcm[i])
-                    val right = clean(pcm[i + 1])
-                    pcm[i] = left
-                    pcm[i + 1] = right
-                    peakLeft = maxOf(peakLeft, abs(left))
-                    peakRight = maxOf(peakRight, abs(right))
-                    squares += left * left + right * right
-                }
-                meter.peakLeft = peakLeft
-                meter.peakRight = peakRight
-                if (sqrt(squares / pcm.size) >= 0.0002511886) lastAudibleUs = block.capturedUs
-                meter.silent = block.capturedUs - lastAudibleUs >= 2_000_000L
-
-                val target = server.streamTarget?.takeIf { it.generation == generation }
-                if (target !== encodedFor) {
+                val current = server.streamTarget(streamId)?.takeIf { it.generation == generation }
+                if (current !== target) {
                     encoder?.close()
-                    encoder = target?.let {
-                        CoreEncoder(it.link.maxPayload, bitrate = BITRATE_KBPS * 1000,
-                            red = if (it.link == LinkFraming.UDP) 1 else 0, epoch = it.epoch)
+                    target = current
+                    format = current?.format ?: StreamFormat(StreamAudioConfig.DEFAULT, 0)
+                    encoder = current?.let { newEncoder(it, format) }
+                    position = 0
+                    syncPending = current != null
+                }
+                if (position > 0 && timestamp + position / 2 != block.timestamp) position = 0
+                if (position == 0) {
+                    timestamp = block.timestamp
+                    val proposed = current?.pollProposal()
+                    if (proposed != null && encoder != null) {
+                        val previous = format.config
+                        if (proposed.codec != previous.codec) {
+                            val replacement = StreamFormat(proposed, (format.epoch + 1) and 255)
+                            val next = runCatching { newEncoder(current, replacement) }.getOrNull()
+                            if (next == null) {
+                                current.rejectConfig()
+                            } else {
+                                encoder.close()
+                                encoder = next
+                                format = replacement
+                                syncPending = true
+                                current.acknowledge(format)
+                            }
+                        } else if (updateOpus(encoder, previous, proposed)) {
+                            format = format.copy(config = proposed)
+                            current.acknowledge(format)
+                        } else {
+                            current.rejectConfig()
+                        }
                     }
-                    encodedFor = target
                 }
-                if (target != null && encoder != null && active.get()) {
-                    val sequence = target.reserveSequence()
-                    if (encoder.encode(pcm, BLOCK_FRAMES, block.timestamp, sequence.toInt(), header, payload) == 0)
-                        target.send(sequence, header, payload, block.capturedUs)
-                }
+                for (i in block.pcm.indices) pcm[position + i] = clean(block.pcm[i])
+                val capturedUs = block.capturedUs
+                position += block.pcm.size
                 ring.release()
+                val config = format.config
+                if (position < config.frames * 2) continue
+                val quiet = meter.measure(pcm, position, capturedUs)
+                position = 0
+                if (current != null && encoder != null && active.get()) {
+                    val sequence = current.reserveSequence()
+                    if (encoder.encode(pcm, config.frames, timestamp, sequence.toInt(), header, payload, config.redDepth) == 0) {
+                        if (syncPending) header[1] = (header[1].toInt() or WireHeader.FLAG_CFG_EPOCH_SYNC).toByte()
+                        if (quiet) header[1] = (header[1].toInt() or WireHeader.FLAG_SILENCE).toByte()
+                        current.send(sequence, header, payload, capturedUs)
+                        syncPending = false
+                    }
+                }
             }
         } catch (error: Exception) {
             fail(error)
@@ -120,6 +165,22 @@ internal class CaptureEngine(
         } finally {
             encoder?.close()
         }
+    }
+
+    private fun newEncoder(target: MimiWireServer.StreamTarget, format: StreamFormat): CoreEncoder {
+        val config = format.config
+        val nativeBitrate = if (config.codec == "opus") config.bitrateKbps * 1000 else 160_000
+        return CoreEncoder(target.link.maxPayload, config.wireType and 0x0f, config.nativeApp,
+            config.frameMs, nativeBitrate, streamId, format.epoch)
+    }
+
+    private fun updateOpus(encoder: CoreEncoder, previous: StreamAudioConfig, next: StreamAudioConfig): Boolean {
+        if (next.codec != "opus") return true
+        val bitrateChanged = previous.bitrateKbps != next.bitrateKbps
+        if (bitrateChanged && encoder.updateBitrate(next.bitrateKbps * 1000) != 0) return false
+        if (previous.opusApp == next.opusApp || encoder.updateOpusApp(next.nativeApp) == 0) return true
+        if (bitrateChanged) check(encoder.updateBitrate(previous.bitrateKbps * 1000) == 0)
+        return false
     }
 
     private fun clean(sample: Float) = if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
@@ -136,17 +197,20 @@ internal class CaptureEngine(
         active.set(false)
         LockSupport.unpark(processor)
         LockSupport.unpark(producer)
+        joinWorkers(producer, processor)
     }
 }
 
+private const val CHUNK_FRAMES = 240
+
 private class PcmRing {
     class Block {
-        val pcm = FloatArray(BLOCK_SAMPLES)
+        val pcm = FloatArray(CHUNK_FRAMES * 2)
         var timestamp = 0L
         var capturedUs = 0L
     }
 
-    private val blocks = Array(8) { Block() }
+    private val blocks = Array(16) { Block() }
     @Volatile private var written = 0L
     @Volatile private var consumed = 0L
 

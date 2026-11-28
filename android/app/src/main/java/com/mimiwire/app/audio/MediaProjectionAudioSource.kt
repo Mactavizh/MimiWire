@@ -16,7 +16,7 @@ internal class MediaProjectionAudioSource(
     onProjectionStopped: () -> Unit,
 ) : IAudioSource {
     private var recorder: AudioRecord? = null
-    private val excludeAppUid = excludeSelf || stream2Active
+    val excludeAppUid = excludeSelf || stream2Active
     private var detached = false
     private val callback = object : MediaProjection.Callback() {
         override fun onStop() {

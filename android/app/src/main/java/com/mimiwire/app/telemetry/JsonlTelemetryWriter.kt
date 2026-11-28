@@ -2,6 +2,7 @@ package com.mimiwire.app.telemetry
 
 import android.util.Log
 import com.mimiwire.app.audio.CaptureMeter
+import com.mimiwire.app.audio.ReceiverStats
 import com.mimiwire.app.net.LinkStats
 import org.json.JSONObject
 import java.io.File
@@ -22,14 +23,17 @@ internal class JsonlTelemetryWriter(directory: File) : AutoCloseable {
         append(record("state_change").put("category", category).put("from", from).put("to", to).put("detail", detail))
     }
 
-    fun metrics(stats: LinkStats, meter: CaptureMeter) {
+    fun metrics(stats: LinkStats, meter: CaptureMeter, streamId: Int, receiver: ReceiverStats? = null) {
         append(record("metrics").put("session_id", stats.sessionId).put("transport", stats.mode.telemetry)
-            .put("stream_id", 1).put("cfg_epoch", stats.epoch)
+            .put("stream_id", streamId).put("cfg_epoch", stats.epoch)
             .put("rtt_ms", if (stats.rttUs < 0) JSONObject.NULL else stats.rttUs / 1000.0)
-            .put("jitter_ms", 0.0).put("target_buf_ms", 0.0).put("actual_buf_ms", 0.0)
-            .put("drift_ppm", 0.0).put("resample_ratio", 1.0)
-            .put("rx_packets", 0).put("rx_late_packets", 0).put("rx_lost_packets", 0)
-            .put("red_recovered", 0).put("plc_frames", 0).put("underruns", 0).put("overruns", 0)
+            .put("jitter_ms", receiver?.jitterMs ?: 0.0).put("target_buf_ms", receiver?.targetBufMs ?: 0.0)
+            .put("actual_buf_ms", receiver?.actualBufMs ?: 0.0).put("drift_ppm", receiver?.driftPpm ?: 0.0)
+            .put("resample_ratio", receiver?.resampleRatio ?: 1.0)
+            .put("rx_packets", receiver?.rxPackets ?: 0).put("rx_late_packets", receiver?.rxLatePackets ?: 0)
+            .put("rx_lost_packets", receiver?.rxLostPackets ?: 0).put("red_recovered", receiver?.redRecovered ?: 0)
+            .put("plc_frames", receiver?.plcFrames ?: 0).put("underruns", receiver?.underruns ?: 0)
+            .put("overruns", receiver?.overruns ?: 0)
             .put("tx_packets", stats.sent).put("tx_dropped_expired", stats.expired)
             .put("tx_dropped_queue", stats.queueDrops).put("tx_write_block_p99_ms", stats.writeP99Ms)
             .put("auth_failures", stats.authFailures).put("replays_dropped", stats.replayDrops)

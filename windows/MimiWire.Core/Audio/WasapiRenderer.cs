@@ -10,6 +10,8 @@ public enum OutputEndpointState { Ready, FollowingDefault, EndpointMissing }
 public sealed record RenderEndpoint(string EndpointId, string FriendlyName, bool IsDefault,
     uint MixSampleRate, ushort MixChannels);
 
+public sealed record VirtualMicCable(RenderEndpoint RenderEndpoint, string? PairedCaptureHint, bool IsKnownVirtualCable);
+
 internal sealed record EndpointStatus(OutputEndpointState State, RenderEndpoint? Endpoint, string? Detail = null);
 
 [GeneratedComClass]
@@ -45,6 +47,7 @@ public sealed unsafe class WasapiRenderer : IDisposable
 {
     private readonly AudioOutputPump _pump;
     private readonly Action<EndpointStatus> _status;
+    private readonly bool _allowDefault;
     private readonly AutoResetEvent _changes = new(false);
     private readonly AutoResetEvent _audio = new(false);
     private readonly object _settings = new();
@@ -54,10 +57,11 @@ public sealed unsafe class WasapiRenderer : IDisposable
     private Exception? _terminalError;
     private int _stopping;
 
-    internal WasapiRenderer(AudioOutputPump pump, Action<EndpointStatus> status)
+    internal WasapiRenderer(AudioOutputPump pump, Action<EndpointStatus> status, bool allowDefault = true)
     {
         _pump = pump;
         _status = status;
+        _allowDefault = allowDefault;
         _thread = new Thread(Run) { IsBackground = true, Name = "MimiWire WASAPI render" };
         _thread.SetApartmentState(ApartmentState.MTA);
         _thread.Start();
@@ -65,6 +69,70 @@ public sealed unsafe class WasapiRenderer : IDisposable
 
     public static Task<IReadOnlyList<RenderEndpoint>> EnumerateEndpointsAsync(CancellationToken ct = default) =>
         Task.Run(Enumerate, ct);
+
+    public static Task<IReadOnlyList<VirtualMicCable>> DetectVirtualMicEndpointsAsync(CancellationToken ct = default) =>
+        Task.Run<IReadOnlyList<VirtualMicCable>>(() =>
+        {
+            var endpoints = Enumerate();
+            ct.ThrowIfCancellationRequested();
+            var inputs = EnumerateCaptureNames();
+            return Array.AsReadOnly(endpoints.Select(endpoint =>
+            {
+                ct.ThrowIfCancellationRequested();
+                string name = endpoint.FriendlyName;
+                string? family = VirtualCableNames.FirstOrDefault(pattern => name.Contains(pattern,
+                    StringComparison.OrdinalIgnoreCase));
+                string? hint = family is null ? null : MatchCapture(name, family, inputs);
+                return new VirtualMicCable(endpoint, hint, family is not null);
+            }).ToArray());
+        }, ct);
+
+    private static readonly string[] VirtualCableNames =
+        ["VB-Audio", "CABLE Input", "Virtual Audio", "VoiceMeeter", "NetEase Virtual", "VAC", "Hi-Fi Cable"];
+
+    private static string? MatchCapture(string renderName, string family, List<string> captures)
+    {
+        const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+        string expected = renderName.Replace("Input", "Output", comparison)
+            .Replace("In ", "Out ", comparison);
+        string? exact = captures.Find(name => name.Equals(expected, comparison));
+        if (exact is not null)
+            return exact;
+        int first = renderName.IndexOf('(');
+        string qualifier = first >= 0 ? renderName[first..] : family.Replace("Input", "Output", comparison);
+        var matching = captures.Where(name => name.Contains(qualifier, comparison)).Take(2).ToArray();
+        return matching.Length == 1 ? matching[0] : null;
+    }
+
+    private static List<string> EnumerateCaptureNames()
+    {
+        Check(CoInitializeEx(0, 0));
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDeviceCollection? collection = null;
+        try
+        {
+            enumerator = CreateEnumerator();
+            Check(enumerator.EnumAudioEndpoints(Capture, Active, out nint devices));
+            collection = Wrap<IMMDeviceCollection>(devices);
+            Check(collection.GetCount(out uint count));
+            var names = new List<string>();
+            for (uint index = 0; index < count; index++)
+            {
+                Check(collection.Item(index, out nint pointer));
+                var device = Wrap<IMMDevice>(pointer);
+                try { names.Add(FriendlyName(device, EndpointId(device))); }
+                catch (COMException ex) when (ex.HResult is NotFound or DeviceInvalidated) { }
+                finally { Release(device); }
+            }
+            return names;
+        }
+        finally
+        {
+            Release(collection);
+            Release(enumerator);
+            CoUninitialize();
+        }
+    }
 
     internal Task SelectAsync(string? endpointId)
     {
@@ -154,7 +222,7 @@ public sealed unsafe class WasapiRenderer : IDisposable
 
                 try
                 {
-                    string? defaultId = DefaultId(enumerator);
+                    string? defaultId = _allowDefault ? DefaultId(enumerator) : null;
                     string? id = selected ?? defaultId;
                     using var device = OpenDevice(enumerator, id);
                     if (device.Value is null ||
@@ -165,7 +233,7 @@ public sealed unsafe class WasapiRenderer : IDisposable
                         if (device.Value is not null)
                             stream = new RenderStream(device.Value, defaultId, handles[1]);
                     }
-                    var state = selected is null ? OutputEndpointState.FollowingDefault :
+                    var state = selected is null && _allowDefault ? OutputEndpointState.FollowingDefault :
                         stream is null ? OutputEndpointState.EndpointMissing : OutputEndpointState.Ready;
                     _status(new EndpointStatus(state, stream?.Endpoint,
                         stream is null ? "Selected audio output is unavailable." : null));
@@ -175,7 +243,7 @@ public sealed unsafe class WasapiRenderer : IDisposable
                 {
                     stream?.Dispose();
                     stream = null;
-                    _status(new EndpointStatus(selected is null ? OutputEndpointState.FollowingDefault :
+                    _status(new EndpointStatus(selected is null && _allowDefault ? OutputEndpointState.FollowingDefault :
                         OutputEndpointState.EndpointMissing, null, ex.Message));
                     selection?.TrySetResult();
                 }
@@ -271,24 +339,28 @@ public sealed unsafe class WasapiRenderer : IDisposable
         finally { Marshal.FreeCoTaskMem(id); }
     }
 
-    private static RenderEndpoint Describe(IMMDevice device, IAudioClient client, string? defaultId)
+    private static string FriendlyName(IMMDevice device, string id)
     {
-        string id = EndpointId(device);
         Check(device.OpenPropertyStore(0, out nint properties));
         var store = Wrap<IPropertyStore>(properties);
-        string name;
         PropVariant value = default;
         try
         {
             var key = new PropertyKey(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14);
             Check(store.GetValue(in key, out value));
-            name = value.Type == 31 ? Marshal.PtrToStringUni(value.String) ?? id : id;
+            return value.Type == 31 ? Marshal.PtrToStringUni(value.String) ?? id : id;
         }
         finally
         {
             PropVariantClear(ref value);
             Release(store);
         }
+    }
+
+    private static RenderEndpoint Describe(IMMDevice device, IAudioClient client, string? defaultId)
+    {
+        string id = EndpointId(device);
+        string name = FriendlyName(device, id);
         Check(client.GetMixFormat(out WaveFormat* mix));
         try
         {

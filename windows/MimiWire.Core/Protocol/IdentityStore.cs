@@ -9,14 +9,21 @@ internal sealed class IdentityStore
 {
     private readonly string _path;
     private readonly string _mutexName;
+    private readonly object _memoryLock = new();
+    private StoredIdentity? _ephemeralData;
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     private sealed record StoredIdentity(int V, Guid DeviceId, byte[] PrivateKey, Dictionary<string, string> Peers);
 
-    internal IdentityStore(string? path)
+    internal static string DefaultPath => Path.GetFullPath(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "identity.json"));
+
+    internal bool IsEphemeral { get; }
+
+    internal IdentityStore(string? path, bool ephemeral = false)
     {
-        _path = Path.GetFullPath(path ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "identity.json"));
-        _mutexName = @"Local\MimiWire.Identity." + Convert.ToHexString(
+        IsEphemeral = ephemeral;
+        _path = ephemeral ? string.Empty : Path.GetFullPath(path ?? DefaultPath);
+        _mutexName = ephemeral ? string.Empty : @"Local\MimiWire.Identity." + Convert.ToHexString(
             SHA256.HashData(Encoding.UTF8.GetBytes(_path.ToUpperInvariant())));
     }
 
@@ -63,6 +70,20 @@ internal sealed class IdentityStore
 
     private T Access<T>(Func<StoredIdentity, T> action)
     {
+        if (IsEphemeral)
+        {
+            lock (_memoryLock)
+            {
+                if (_ephemeralData is null)
+                {
+                    using var identity = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                    byte[] key = identity.ExportPkcs8PrivateKey();
+                    try { _ephemeralData = new StoredIdentity(1, Guid.NewGuid(), UserData.Protect(key), new()); }
+                    finally { CryptographicOperations.ZeroMemory(key); }
+                }
+                return action(_ephemeralData);
+            }
+        }
         using var gate = new Mutex(false, _mutexName);
         try { gate.WaitOne(); }
         catch (AbandonedMutexException) { }
@@ -91,11 +112,21 @@ internal sealed class IdentityStore
 
     private void Save(StoredIdentity data)
     {
+        if (IsEphemeral)
+        {
+            _ephemeralData = data;
+            return;
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         string temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(data, Json));
+            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(data, Json);
+            using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(payload);
+                fs.Flush(flushToDisk: true);
+            }
             File.Move(temp, _path, overwrite: true);
         }
         finally { File.Delete(temp); }

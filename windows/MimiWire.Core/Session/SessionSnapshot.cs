@@ -1,4 +1,5 @@
 using MimiWire.Core.Audio;
+using MimiWire.Core.Config;
 using MimiWire.Core.Native;
 using MimiWire.Core.Transport;
 
@@ -40,5 +41,18 @@ public sealed record SessionSnapshot
     public float PeakL { get; init; }
     public float PeakR { get; init; }
     public bool LocalMuted { get; init; }
+    public float PcPeakL { get; init; }
+    public float PcPeakR { get; init; }
+    public float MicPeakL { get; init; }
+    public float MicPeakR { get; init; }
+    public bool MicMuted { get; init; }
+    public OutputEndpointState MicOutputEndpointState { get; init; } = OutputEndpointState.EndpointMissing;
+    public RenderEndpoint? ActiveMicEndpoint { get; init; }
+    public PeerCaptureAuthState PeerMicAuthState { get; init; } = PeerCaptureAuthState.NotGranted;
+    public MwReceiverStats MicReceiverStats { get; init; }
+    public AudioStreamConfig? PcAudioConfig { get; init; }
+    public AudioStreamConfig? PhoneMediaConfig { get; init; }
+    public AudioStreamConfig? PhoneMicConfig { get; init; }
+    public string ActivePresetId { get; init; } = "balanced";
     public string StatusMessage { get; init; } = "Idle";
 }

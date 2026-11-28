@@ -8,7 +8,7 @@ internal class SyntheticToneAudioSource : IAudioSource {
     private var index = 0
     private var nextBlock = 0L
 
-    override fun open() { nextBlock = System.nanoTime() + BLOCK_NS }
+    override fun open() { nextBlock = System.nanoTime() }
 
     override fun read(destination: FloatArray, offset: Int, count: Int): Int {
         val now = System.nanoTime()
@@ -16,7 +16,8 @@ internal class SyntheticToneAudioSource : IAudioSource {
             LockSupport.parkNanos(nextBlock - now)
             return 0
         }
-        nextBlock = if (now - nextBlock > BLOCK_NS) now + BLOCK_NS else nextBlock + BLOCK_NS
+        val duration = (count / 2) * 1_000_000_000L / SAMPLE_RATE
+        nextBlock = if (now - nextBlock > duration) now + duration else nextBlock + duration
         for (sample in offset until offset + count step 2) {
             val value = ToneSamples.wave[index]
             destination[sample] = value
@@ -28,7 +29,6 @@ internal class SyntheticToneAudioSource : IAudioSource {
 
     override fun close() = Unit
 
-    private companion object { const val BLOCK_NS = 10_000_000L }
 }
 
 internal object ToneSamples {
