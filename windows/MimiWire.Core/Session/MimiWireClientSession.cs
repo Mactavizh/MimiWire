@@ -61,13 +61,17 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             throw;
         }
         if (silentSink)
+        {
             _endpoint = new(OutputEndpointState.Ready, null);
+            _micEndpoint = new(OutputEndpointState.Ready, null);
+        }
     }
 
     public SessionSnapshot GetSnapshot()
     {
         lock (_sync)
         {
+            PublishMicEndpointRecovery();
             var peaks = _pump.Peaks;
             var micPeaks = _micPump.Peaks;
             var endpoint = Volatile.Read(ref _endpoint);
@@ -105,8 +109,14 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     public Task<IReadOnlyList<AdbDeviceInfo>> ListAdbDevicesAsync(CancellationToken ct) =>
         AdbForwardTransport.ListDevicesAsync(ct);
 
+    public Task<IReadOnlyList<RndisAdapterInfo>> DetectRndisAsync(CancellationToken ct = default) =>
+        RndisDetector.DetectAsync(ct);
+
     public Task ConnectLanAsync(string host, int tcpPort, bool autoAcceptSas, CancellationToken ct) =>
-        ConnectAsync(LanTarget(host, tcpPort), autoAcceptSas, null, ct);
+        ConnectAsync(SplitUdpTarget(TransportKind.LanUdp, host, tcpPort), autoAcceptSas, null, ct);
+
+    public Task ConnectRndisAsync(string host, int tcpPort, bool autoAcceptSas, CancellationToken ct) =>
+        ConnectAsync(SplitUdpTarget(TransportKind.UsbRndis, host, tcpPort), autoAcceptSas, null, ct);
 
     public Task ConnectAdbAsync(string serial, bool autoAcceptSas, CancellationToken ct)
     {
@@ -119,16 +129,18 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     {
         TransportKind.UsbAdb => $"adb:{address}",
         TransportKind.LanUdp => $"lan:{address.ToLowerInvariant()}:{port}",
+        TransportKind.UsbRndis => $"rndis:{address.ToLowerInvariant()}:{port}",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
-    private static Target LanTarget(string host, int port)
+    private static Target SplitUdpTarget(TransportKind kind, string host, int port)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(host);
         ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
-        return new Target(FormatLocator(TransportKind.LanUdp, host, port), TransportKind.LanUdp,
-            async token => await LanSplitTransport.ConnectAsync(host, port, token).ConfigureAwait(false));
+        return new Target(FormatLocator(kind, host, port), kind,
+            async token => await LanSplitTransport.ConnectAsync(host, port, token,
+                requireRndis: kind == TransportKind.UsbRndis).ConfigureAwait(false));
     }
 
     public bool HasSavedPairing(TransportKind kind, string address, int port = 49160)
@@ -281,7 +293,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
 
             int retries = 0;
             bool firstAttempt = true;
-            int[] delays = [500, 1000, 2000, 4000, 5000];
+            int[] delays = [500, 1000, 2000, 4000, 5000, 5000];
             while (true)
             {
                 QrAttempt? attemptQr = firstAttempt ? qr : null;
@@ -298,7 +310,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                         throw;
                     Publish(s => s with { LinkState = LinkState.Reconnecting,
                         PhoneMedia = s.PeerCaptureState == PeerCaptureAuthState.RevokedBySystem ?
-                            StreamFlowState.WaitingAuth : StreamFlowState.Off, StatusMessage = ex.Message });
+                            StreamFlowState.WaitingAuth : StreamFlowState.Off,
+                        StatusMessage = $"连接中断，正在重连 ({retries + 1}/{delays.Length})：{ex.Message}" });
                     await Task.Delay(delays[retries++], ct).ConfigureAwait(false);
                 }
             }
@@ -312,6 +325,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             Publish(s => s with
             {
                 LinkState = LinkState.Disconnected, PhoneMedia = StreamFlowState.Off, SasCode = null,
+                PhoneMic = StreamFlowState.Off,
                 PairingState = s.PairingState == PairingState.PairingPending ? PairingState.Unpaired : s.PairingState,
                 ConnectedDevice = null, StatusMessage = failure?.Message ?? "Disconnected"
             });
@@ -342,13 +356,19 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         }
     }
 
-    private void PublishEndpoint()
+    private void PublishEndpoint() => Publish(s =>
     {
         var status = Volatile.Read(ref _endpoint);
-        Publish(s => s.OutputEndpointState == status.State && s.ActiveOutputEndpoint == status.Endpoint ? s :
-            s with { OutputEndpointState = status.State, ActiveOutputEndpoint = status.Endpoint,
-                StatusMessage = status.Detail ?? s.StatusMessage });
-    }
+        bool recovered = status.State != OutputEndpointState.EndpointMissing && s.PhoneMedia == StreamFlowState.ErrorActionRequired;
+        if (!recovered && s.OutputEndpointState == status.State && s.ActiveOutputEndpoint == status.Endpoint)
+            return s;
+        return s with
+        {
+            OutputEndpointState = status.State, ActiveOutputEndpoint = status.Endpoint,
+            PhoneMedia = recovered ? StreamFlowState.Off : s.PhoneMedia,
+            StatusMessage = recovered ? "输出设备已恢复" : status.Detail ?? s.StatusMessage
+        };
+    });
 
     private void Publish(Func<SessionSnapshot, SessionSnapshot> update)
     {

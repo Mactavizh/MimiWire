@@ -28,12 +28,15 @@ public sealed record AudioStreamConfig(string Codec, int FrameMs, int BitrateKbp
 {
     internal FrameType FrameType => Codec == "opus" ? FrameType.AudioOpus : FrameType.AudioPcm16;
 
-    internal bool Supports(TransportKind link) =>
-        (Mode is "audio" or "lowdelay") && (FrameMs is 5 or 10 or 20) &&
-        (Codec == "opus" && BitrateKbps is >= 32 and <= 510 &&
-            RedDepth >= 0 && RedDepth <= (link == TransportKind.LanUdp ? 2 : 0) ||
-         Codec == "pcm16" && RedDepth == 0 && BitrateKbps > 0 && link != TransportKind.BtRfcomm &&
-            (link != TransportKind.LanUdp || FrameMs == 5));
+    internal bool Supports(TransportKind link)
+    {
+        bool udp = link is TransportKind.LanUdp or TransportKind.UsbRndis;
+        return (Mode is "audio" or "lowdelay") && (FrameMs is 5 or 10 or 20) &&
+            (Codec == "opus" && BitrateKbps is >= 32 and <= 510 &&
+                RedDepth >= 0 && RedDepth <= (udp ? 2 : 0) ||
+             Codec == "pcm16" && RedDepth == 0 && BitrateKbps > 0 && link != TransportKind.BtRfcomm &&
+                (!udp || FrameMs == 5));
+    }
 
     internal MwEncoderConfig ToEncoder() => new(Codec == "opus" ? MwCodec.Opus : MwCodec.Pcm16,
         Mode == "audio" ? MwOpusApp.Audio : MwOpusApp.LowDelay, (ushort)FrameMs,
@@ -87,7 +90,7 @@ public static class AudioPresets
         }
 
         bool pcm = profile.Codec == "pcm16";
-        bool udp = transport == TransportKind.LanUdp;
+        bool udp = transport is TransportKind.LanUdp or TransportKind.UsbRndis;
         var config = new AudioStreamConfig(profile.Codec, pcm && udp ? 5 : profile.FrameMs,
             pcm ? 1536 : profile.BitrateKbps, udp && !pcm ? profile.RedDepthUdp : 0,
             profile.OpusApp == "restricted_lowdelay" ? "lowdelay" : "audio");

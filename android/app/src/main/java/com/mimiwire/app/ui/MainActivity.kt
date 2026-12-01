@@ -2,6 +2,7 @@ package com.mimiwire.app.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -102,13 +103,24 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        if (savedInstanceState == null) handleAdb(intent)
+        if (savedInstanceState == null) handleAdb(intent) else intent.removeExtra(EXTRA_TILE_START)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleAdb(intent)
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        MimiWireRuntime.refreshLocalAddresses()
+        // The private alias is required because external apps can launch MainActivity itself.
+        if (intent.`package` == packageName && intent.component == ComponentName(packageName, TILE_START_COMPONENT) &&
+            intent.getBooleanExtra(EXTRA_TILE_START, false)) {
+            intent.removeExtra(EXTRA_TILE_START)
+            send(Commands.START_SERVER)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -183,5 +195,10 @@ class MainActivity : ComponentActivity() {
         val started = MimiWireService.dispatch(this, action, extras)
         if (!started) MimiWireRuntime.error("无法启动音频共享服务")
         return started
+    }
+
+    companion object {
+        internal const val EXTRA_TILE_START = "mimiwire_tile_start"
+        internal const val TILE_START_COMPONENT = "com.mimiwire.app.ui.TileStartActivity"
     }
 }

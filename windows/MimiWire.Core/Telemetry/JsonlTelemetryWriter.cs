@@ -41,7 +41,13 @@ internal sealed class JsonlTelemetryWriter : IDisposable
         Write(new
         {
             ts_utc = Utc(), side = "pc", @event = "metrics", session_id = s.SessionId,
-            transport = s.TransportKind == TransportKind.LanUdp ? "lan_udp" : "usb_adb",
+            transport = s.TransportKind switch
+            {
+                TransportKind.LanUdp => "lan_udp",
+                TransportKind.UsbRndis => "usb_rndis",
+                TransportKind.BtRfcomm => "bt_rfcomm",
+                _ => "usb_adb"
+            },
             stream_id = streamId, cfg_epoch = cfgEpoch, rtt_ms = s.RttMs, jitter_ms = stats.JitterMs,
             target_buf_ms = stats.TargetBufMs, actual_buf_ms = stats.ActualBufMs, drift_ppm = stats.DriftPpm,
             resample_ratio = stats.ResampleRatio, rx_packets = stats.RxPackets, rx_late_packets = stats.RxLatePackets,

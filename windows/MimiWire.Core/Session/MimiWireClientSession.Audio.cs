@@ -288,7 +288,14 @@ public sealed partial class MimiWireClientSession
             if (endpointId is null && _activeConnection is { } connection && (connection.Mic.Requested || connection.Mic.Receiving))
                 BlockMic(connection);
             if (_silentSink)
+            {
+                var state = endpointId is null ? OutputEndpointState.EndpointMissing : OutputEndpointState.Ready;
+                Volatile.Write(ref _micEndpoint, new EndpointStatus(state, null));
+                PublishMicEndpointRecovery();
+                if (endpointId is not null && _activeConnection?.Mic.Receiving == true)
+                    _micPump.Active = true;
                 return;
+            }
             if (endpointId is not null)
                 _micRenderer ??= new WasapiRenderer(_micPump, status => Volatile.Write(ref _micEndpoint, status),
                     allowDefault: false);
@@ -304,6 +311,7 @@ public sealed partial class MimiWireClientSession
                 if (ReferenceEquals(_micSelection, selection))
                 {
                     _micSelection = null;
+                    PublishMicEndpointRecovery();
                     if (_activeConnection is { } connection && (connection.Mic.Requested || connection.Mic.Receiving))
                     {
                         if (!MicReady())
@@ -336,6 +344,21 @@ public sealed partial class MimiWireClientSession
                 connection.Mic.OutputBlocked = false;
                 Publish(s => s with { PhoneMic = StreamFlowState.Starting });
             }
+            return Task.CompletedTask;
+        }
+    }
+
+    public Task StopPhoneMediaAsync()
+    {
+        lock (_sync)
+        {
+            if (_activeConnection is { } connection && connection.Media.Receiving)
+            {
+                StopIncoming(connection.Media, _pump);
+                if (!connection.TrySendJson(new { v = 1, op = "stream_stop", stream_id = 1, reason = "user_stop" }))
+                    _connection?.Cancel();
+            }
+            Publish(s => s with { PhoneMedia = StreamFlowState.Off, PhoneMediaConfig = null });
             return Task.CompletedTask;
         }
     }
@@ -380,11 +403,17 @@ public sealed partial class MimiWireClientSession
 
     private bool MicReady()
     {
-        if (_silentSink)
-            return true;
         EndpointStatus endpoint = Volatile.Read(ref _micEndpoint);
-        return _micSelection is null && endpoint.State == OutputEndpointState.Ready && _micEndpointId is not null &&
-            string.Equals(endpoint.Endpoint?.EndpointId, _micEndpointId, StringComparison.OrdinalIgnoreCase);
+        return endpoint.State == OutputEndpointState.Ready && (_silentSink ||
+            _micSelection is null && _micEndpointId is not null &&
+            string.Equals(endpoint.Endpoint?.EndpointId, _micEndpointId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // The caller holds _sync. Recovery only clears the error; a new user request starts capture.
+    private void PublishMicEndpointRecovery()
+    {
+        if (_snapshot.PhoneMic == StreamFlowState.ErrorActionRequired && MicReady())
+            Publish(s => s with { PhoneMic = StreamFlowState.Off });
     }
 
     private void BlockMic(Connection connection)

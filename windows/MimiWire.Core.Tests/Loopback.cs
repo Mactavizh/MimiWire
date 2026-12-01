@@ -332,6 +332,17 @@ internal static partial class Program
         Equal(StreamFlowState.ErrorActionRequired, missing.PhoneMic, "missing mic endpoint requires user action");
         Equal(OutputEndpointState.EndpointMissing, missing.MicOutputEndpointState, "missing mic endpoint state");
 
+        await session.SetVirtualMicEndpointAsync("test-cable");
+        Equal(StreamFlowState.Off, session.GetSnapshot().PhoneMic, "restored mic endpoint clears the error");
+        await Send(new
+        {
+            v = 1, op = "stream_start", stream_id = 3, cfg_epoch = 1, codec = "pcm16", sample_rate = 48000,
+            channels = 2, frame_ms = 5, bitrate_kbps = 1536, red_depth = 0, mode = "audio"
+        });
+        await Send(new { v = 1, op = "error", message = "mic restoration check" });
+        var restored = await WaitSnapshotAsync(session, s => s.StatusMessage == "mic restoration check", ct);
+        Equal(StreamFlowState.Off, restored.PhoneMic, "unsolicited mic start after endpoint recovery is ignored");
+
         await Send(new { v = 1, op = "stream_stop", stream_id = 2, reason = "user_stop" });
         await WaitSnapshotAsync(session, s => s.PcSystem == StreamFlowState.Off, ct);
         await session.StartPcAudioAsync(syntheticTone: true, ct);

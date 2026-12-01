@@ -30,8 +30,11 @@ public sealed partial class MainWindow
     private ContentDialog? activeQrDialog;
     private CancellationTokenSource? activeQrCts;
     private string? copiedQrOffer, lastRevokeKey;
+    private Task clipboardCleanupTask = Task.CompletedTask;
     private int revokeCheckSeq;
     private readonly List<string> presetIds = [];
+
+    internal Task PendingClipboardCleanup => clipboardCleanupTask;
 
     private void CancelQrDialog()
     {
@@ -43,19 +46,42 @@ public sealed partial class MainWindow
     private void ClearCopiedQrOffer()
     {
         string? expected = copiedQrOffer;
-        copiedQrOffer = null;
         if (expected is null) return;
+        if (TryClearClipboardIfMatches(expected))
+        {
+            if (ReferenceEquals(copiedQrOffer, expected)) copiedQrOffer = null;
+            return;
+        }
+        clipboardCleanupTask = RetryClearClipboardAsync(expected);
+    }
+
+    private async Task RetryClearClipboardAsync(string expected)
+    {
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            await Task.Delay(50).ConfigureAwait(false);
+            if (!ReferenceEquals(copiedQrOffer, expected)) return;
+            if (TryClearClipboardIfMatches(expected))
+            {
+                if (ReferenceEquals(copiedQrOffer, expected)) copiedQrOffer = null;
+                return;
+            }
+        }
+    }
+
+    private static bool TryClearClipboardIfMatches(string expected)
+    {
         const uint cfUnicodeText = 13;
-        if (!OpenClipboard(0)) return;
+        if (!OpenClipboard(0)) return false;
         try
         {
             nint handle = GetClipboardData(cfUnicodeText);
-            if (handle == 0) return;
+            if (handle == 0) return true;
             int expectedLen = expected.Length;
             nuint bytes = GlobalSize(handle);
-            if (bytes < ((nuint)expectedLen + 1) * 2) return;
+            if (bytes < ((nuint)expectedLen + 1) * 2) return true;
             nint ptr = GlobalLock(handle);
-            if (ptr == 0) return;
+            if (ptr == 0) return true;
             bool matches = false;
             try
             {
@@ -63,8 +89,7 @@ public sealed partial class MainWindow
                     string.Equals(Marshal.PtrToStringUni(ptr, expectedLen), expected, StringComparison.Ordinal);
             }
             finally { GlobalUnlock(handle); }
-            if (matches)
-                EmptyClipboard();
+            return !matches || EmptyClipboard();
         }
         finally { CloseClipboard(); }
     }
@@ -74,9 +99,10 @@ public sealed partial class MainWindow
         if (Transport.SelectedIndex == 0)
             return AdbDevices.SelectedIndex >= 0 && AdbDevices.SelectedIndex < adb.Count
                 ? (TransportKind.UsbAdb, adb[AdbDevices.SelectedIndex].Serial, 49160) : null;
-        string host = Host.Text.Trim();
-        return !string.IsNullOrWhiteSpace(host) && int.TryParse(Port.Text, out int port) && port is >= 1 and <= 65535
-            ? (TransportKind.LanUdp, host, port) : null;
+        bool rndis = Transport.SelectedIndex == 2;
+        string host = (rndis ? RndisHost.Text : Host.Text).Trim();
+        return !string.IsNullOrWhiteSpace(host) && int.TryParse(rndis ? RndisPort.Text : Port.Text, out int port) && port is >= 1 and <= 65535
+            ? (rndis ? TransportKind.UsbRndis : TransportKind.LanUdp, host, port) : null;
     }
 
     private void UpdateRevokeButton(SessionSnapshot s, bool force = false)
@@ -129,7 +155,7 @@ public sealed partial class MainWindow
         PcStatus.Text = $"状态：{s.PcSystem} · 配置：{s.PcAudioConfig}";
         MicStatus.Text = $"状态：{s.PhoneMic} · 手机授权：{s.PeerMicAuthState} · 输出：{s.MicOutputEndpointState} · 配置：{s.PhoneMicConfig}";
         MediaConfig.Text = $"Stream 1 配置：{s.PhoneMediaConfig}";
-        SettingsTransport.Text = $"当前传输：{s.TransportKind?.ToString() ?? "未连接"}";
+        SettingsTransport.Text = $"当前传输：{(s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : s.TransportKind?.ToString() ?? "未连接")}";
     }
 
     private async Task RefreshMic()
@@ -195,7 +221,8 @@ public sealed partial class MainWindow
     private async void Qr_Click(object sender, RoutedEventArgs e)
     {
         if (qrOpen || sasOpen || closing || Root.XamlRoot is null) return;
-        if (!int.TryParse(Port.Text, out int port) || port is < 1 or > 65535) { Message.Text = "请输入有效端口。"; return; }
+        if (!int.TryParse(Transport.SelectedIndex == 2 ? RndisPort.Text : Port.Text, out int port) || port is < 1 or > 65535) { Message.Text = "请输入有效端口。"; return; }
+        if (Transport.SelectedIndex == 2 && string.IsNullOrWhiteSpace(RndisHost.Text)) { Message.Text = "请先填写手机 IP 地址。"; return; }
         qrOpen = true;
         using var cts = new CancellationTokenSource();
         activeQrCts = cts;
@@ -219,9 +246,10 @@ public sealed partial class MainWindow
                 var deferral = args.GetDeferral();
                 try
                 {
-                    string host = Host.Text.Trim();
+                    string host = (Transport.SelectedIndex == 2 ? RndisHost.Text : Host.Text).Trim();
                     if (string.IsNullOrWhiteSpace(host)) throw new ArgumentException("请先填写手机 IP 地址。");
-                    await session.ConnectLanQrAsync(host, port, cts.Token);
+                    if (Transport.SelectedIndex == 2) await session.ConnectRndisQrAsync(host, port, cts.Token);
+                    else await session.ConnectLanQrAsync(host, port, cts.Token);
                     Message.Text = "已连接";
                 }
                 catch (Exception ex) { args.Cancel = true; Message.Text = ex.Message; }

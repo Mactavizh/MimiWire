@@ -7,17 +7,18 @@ using MimiWire.Core.Config;
 using MimiWire.Core.Session;
 
 const string usage = """
-    MimiWire.Cli --mode adb|lan [--serial <id>] [--host <ip>] [--port 49160]
+    MimiWire.Cli --mode adb|lan|rndis [--serial <id>] [--host <ip>] [--port 49160]
                  [--duration 30] [--auto-sas] [--identity <path>] [--endpoint <id|default>]
                  [--silent-sink] [--jsonl <path>]
                  [--qr-offer-file <path>] [--pc-audio] [--pc-tone]
                  [--phone-mic] [--mic-endpoint <id>] [--preset <id>] [--switch-preset <id>]
 
-    Selects the only connected ADB device or discovered LAN phone if omitted.
+    Without --serial, ADB selects a connected device. Without --host, LAN and RNDIS
+    select the sole discovered phone or USB tethering gateway.
     --silent-sink consumes decoded audio without opening a Windows output endpoint.
     --auto-sas automatically accepts the Windows side of SAS pairing using an isolated test identity.
     --identity uses a custom identity store path instead of the default user store.
-    --qr-offer-file writes a LAN QR v2 offer and waits for confirmation that the phone is armed.
+    --qr-offer-file writes a QR v2 offer for LAN or RNDIS and waits for confirmation that the phone is armed.
     --pc-tone enables Stream 2 with a 440 Hz stereo test tone.
     --phone-mic requests Stream 3. Use an explicit --mic-endpoint or --silent-sink.
     Presets are ultra_low_latency, balanced, hi_fi, uncompressed_pcm, bt_stable and custom.
@@ -54,9 +55,27 @@ try
     }
     else
     {
+        bool rndis = options.Mode == "rndis";
         int port = options.Port ?? 49160;
         string? host = options.Host;
-        if (host is null)
+        if (rndis)
+        {
+            var adapters = await session.DetectRndisAsync(stop.Token);
+            foreach (var adapter in adapters)
+                if (adapter.RouteWarning is { } warning)
+                    Console.Error.WriteLine($"{adapter.AdapterName}: {warning}");
+            if (host is null)
+            {
+                var gateways = adapters.Select(adapter => adapter.PhoneGatewayIp).OfType<string>().Distinct().ToArray();
+                host = gateways.Length switch
+                {
+                    1 => gateways[0],
+                    0 => throw new InvalidOperationException("No USB tethering IPv4 gateway was found. Supply --host."),
+                    _ => throw new InvalidOperationException("Multiple USB tethering IPv4 gateways were found. Supply --host.")
+                };
+            }
+        }
+        else if (host is null)
         {
             var devices = await session.DiscoverLanAsync(stop.Token);
             if (devices.Count != 1)
@@ -73,7 +92,7 @@ try
                 .Select(address => address.Address)
                 .Where(address => !IPAddress.IsLoopback(address))
                 .Select(address => address.ToString()).Distinct();
-            string offer = session.CreateLanQrOffer(addresses);
+            string offer = session.CreateLanQrOffer(addresses, port);
             await File.WriteAllTextAsync(path, offer, stop.Token);
             Console.Error.WriteLine($"QR offer written to {Path.GetFullPath(path)}. Import it on the phone and press Enter within 120 seconds.");
             using var arm = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
@@ -86,10 +105,12 @@ try
             }
             if (input is null)
                 throw new InvalidOperationException("Confirm that the phone imported the offer on standard input.");
-            connecting = session.ConnectLanQrAsync(host, port, stop.Token);
+            connecting = rndis ? session.ConnectRndisQrAsync(host, port, stop.Token) :
+                session.ConnectLanQrAsync(host, port, stop.Token);
         }
         else
-            connecting = session.ConnectLanAsync(host, port, options.AutoSas, stop.Token);
+            connecting = rndis ? session.ConnectRndisAsync(host, port, options.AutoSas, stop.Token) :
+                session.ConnectLanAsync(host, port, options.AutoSas, stop.Token);
     }
     if (!options.AutoSas)
         await ConfirmAsync(session, connecting, stop.Token);
@@ -214,20 +235,20 @@ internal sealed record Options(string Mode, string? Serial, string? Host, int? P
         }
 
         string? mode = values.GetValueOrDefault("--mode");
-        if (mode is not ("adb" or "lan"))
-            throw new ArgumentException("Supply --mode adb or --mode lan. See --help.");
+        if (mode is not ("adb" or "lan" or "rndis"))
+            throw new ArgumentException("Supply --mode adb, --mode lan or --mode rndis. See --help.");
         int? port = values.TryGetValue("--port", out string? p) ? ReadPositive("--port", p, 65535) : null;
         int seconds = values.TryGetValue("--duration", out string? d) ? ReadPositive("--duration", d, int.MaxValue) : 30;
         if ((mode == "adb" && (port is not null || values.ContainsKey("--host"))) ||
-            (mode == "lan" && values.ContainsKey("--serial")))
-            throw new ArgumentException("--serial applies to ADB. --host and --port apply to LAN.");
+            (mode != "adb" && values.ContainsKey("--serial")))
+            throw new ArgumentException("--serial applies to ADB. --host and --port apply to LAN and RNDIS.");
         string? identity = values.GetValueOrDefault("--identity");
         bool autoSas = values.ContainsKey("--auto-sas");
         if (autoSas && identity is not null)
             throw new ArgumentException("--auto-sas always uses an in-memory ephemeral identity and cannot be combined with --identity.");
         string? qr = values.GetValueOrDefault("--qr-offer-file");
-        if (qr is not null && mode != "lan")
-            throw new ArgumentException("--qr-offer-file requires --mode lan.");
+        if (qr is not null && mode == "adb")
+            throw new ArgumentException("--qr-offer-file requires --mode lan or --mode rndis.");
         bool phoneMic = values.ContainsKey("--phone-mic");
         bool silent = values.ContainsKey("--silent-sink");
         string? micEndpoint = values.GetValueOrDefault("--mic-endpoint");

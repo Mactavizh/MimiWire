@@ -13,6 +13,7 @@
 - [x] **Phase 0**：E 盘隔离工具链、6 份契约冻结与黄金向量校验、共享 C/C++ 核心 30 分钟仿真通关、Win11 / Android 17 真机四大 Spike 全部验证通过（详见 [docs/PHASE0_SPIKE_REPORT.md](docs/PHASE0_SPIKE_REPORT.md)）。
 - [x] **Phase 1 (MVP v0.1)**：手机媒体声音 → 电脑扬声器（USB ADB Forward + LAN UDP/TCP，ECDH/ECDSA/AES-256-GCM 加密与防重放、原生 WinUI 3 + MD3 界面、双端诊断面板、GPT-6.2-Astra 安全/并发审查与真机验收通过，测试报告仅保留在本地）。
 - [x] **Phase 2 (v0.2)**：握手协议 v2 升级（RFC 6189 SAS 承诺序 + 双向认证二维码配对）、电脑声音 → 手机扬声器、手机麦克风 → 电脑虚拟麦克风、5 档预设 + 自定义参数热切换、ColorOS 保活引导与 GPT-6.2-Astra 5 轮审查签发 GO（测试报告仅保留在本地）。
-- [ ] **Phase 3 (v0.3)**：日常可用版（托盘销毁省内存、默认设备跟随、快捷磁贴、断线自动重连、未压缩 PCM、发布打包）。
+- [x] **Phase 3 (v0.3)**：日常可用版（WinUI 3 托盘销毁主窗口省内存、默认设备自动跟随、Android 快捷设置磁贴与多网卡 IP 展示、USB RNDIS 检测与路由劫持预警、断线重连加固、便携免安装 ZIP + R8 签名 APK 打包与 GPT-6.2-Astra 4 轮审查签发 GO，详见 [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md)）。
 - [ ] **Phase 4 (v0.4)**：蓝牙 RFCOMM 抗卡顿引擎 + Root / ADB Shell 专业捕获模式。
 - [ ] **Phase 5 (v1.0)**：电脑麦克风监听/对讲、通道快速切换与终版双端审计发布。
+- [ ] **Post-Phase 5 改进清单**：双向静音源设备声音与接收端应用内独立音量调节（已归档至 [docs/POST_PHASE5_BACKLOG.md](docs/POST_PHASE5_BACKLOG.md)）。

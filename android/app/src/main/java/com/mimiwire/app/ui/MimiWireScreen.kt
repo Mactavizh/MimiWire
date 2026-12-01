@@ -224,7 +224,9 @@ private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> 
                     }
                 }
             }
-            Text("${state.address}:$TCP_PORT", fontFamily = FontFamily.Monospace,
+            val endpoints = if (state.addresses.isEmpty()) "${state.address}:$TCP_PORT"
+            else state.addresses.joinToString(" · ", postfix = " · TCP $TCP_PORT") { "${it.label}: ${it.address}" }
+            Text(endpoints, fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onPrimaryContainer)
             state.link.peer?.let { Text(it, color = MaterialTheme.colorScheme.onPrimaryContainer) }
             TextButton(onClick = { onListen(!state.listening) }) {

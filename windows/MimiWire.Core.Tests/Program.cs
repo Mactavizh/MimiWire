@@ -23,6 +23,10 @@ internal static partial class Program
             CheckStream(vectors, keys, frames);
             CheckOpus(vectors.GetProperty("opus_interop"));
             CheckRenderAllocation();
+            CheckRndisDetection();
+            CheckRndisPresets();
+            await CheckRndisPairingAndTelemetryAsync();
+            await CheckRndisReconnectAsync();
             await CheckLoopbackAsync();
             Console.WriteLine("100% PASS");
             return 0;

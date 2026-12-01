@@ -138,6 +138,7 @@ public sealed partial class MimiWireClientSession
         try
         {
             bool resuming = ready.Task.IsCompletedSuccessfully;
+            bool udp = target.Kind is TransportKind.LanUdp or TransportKind.UsbRndis;
             Publish(s => s with
             {
                 LinkState = resuming ? LinkState.Reconnecting : LinkState.Connecting,
@@ -147,7 +148,7 @@ public sealed partial class MimiWireClientSession
                 TxDroppedExpired = 0, TxWriteBlockP99Ms = 0,
                 PeerCaptureState = resuming ? s.PeerCaptureState : PeerCaptureAuthState.NotRequested,
                 PeerMicAuthState = PeerCaptureAuthState.NotGranted,
-                StatusMessage = "Connecting to phone"
+                StatusMessage = resuming ? s.StatusMessage : "Connecting to phone"
             });
             var (deviceId, key) = _identity.Open();
             using var identity = key;
@@ -160,10 +161,10 @@ public sealed partial class MimiWireClientSession
             {
                 LinkState = LinkState.Handshaking,
                 PairingState = mode == PairingMode.PairedResume ? s.PairingState : PairingState.PairingPending,
-                StatusMessage = "Verifying phone identity"
+                StatusMessage = resuming ? s.StatusMessage : "Verifying phone identity"
             });
             var handshake = await HandshakeClient.ConnectAsync(transport.Stream, identity,
-                target.Kind == TransportKind.LanUdp ? TransportMode.LanSplitUdp : TransportMode.StreamMultiplex,
+                udp ? TransportMode.LanSplitUdp : TransportMode.StreamMultiplex,
                 mode, pin, qr?.Secret ?? Array.Empty<byte>(), (code, token) => ConfirmAsync(code, autoAcceptSas, token),
                 setup.Token).ConfigureAwait(false);
             connection = new Connection(transport, handshake, target.Kind);
@@ -181,7 +182,7 @@ public sealed partial class MimiWireClientSession
                 app_ver = "1.0.0", capabilities = new[] { "opus", "pcm16", "red" }
             });
             await AwaitPhaseAsync(connection.Hello.Task, io, dsp, setup.Token).ConfigureAwait(false);
-            if (target.Kind == TransportKind.LanUdp)
+            if (udp)
                 await AwaitPhaseAsync(BindUdpAsync(connection, setup.Token), io, dsp, setup.Token).ConfigureAwait(false);
             ConnectedDevice phone = await connection.Hello.Task.ConfigureAwait(false);
             lock (_sync)
@@ -223,8 +224,11 @@ public sealed partial class MimiWireClientSession
                     _activeConnection = null;
                 stopPc = StopPcAudioLocked(null);
                 _pump.Active = false;
-                _micPump.Active = false;
-                _micPump.ClearPeaks();
+                if (connection is not null)
+                {
+                    connection.Mic.Requested = false;
+                    StopIncoming(connection.Mic, _micPump);
+                }
                 Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null });
             }
             await work.CancelAsync().ConfigureAwait(false);
@@ -335,6 +339,7 @@ public sealed partial class MimiWireClientSession
                 ulong now = MonotonicClock.NowUs;
                 lock (_sync)
                 {
+                    PublishMicEndpointRecovery();
                     if (ReferenceEquals(_activeConnection, connection))
                     {
                         PumpPcAudio(connection, now);
@@ -435,18 +440,25 @@ public sealed partial class MimiWireClientSession
         bool mic = streamId == 3;
         var incoming = mic ? connection.Mic : connection.Media;
         var pump = mic ? _micPump : _pump;
-        if (mic && !incoming.Requested && !incoming.Receiving && op != "stream_start")
+        if (mic && !incoming.Requested)
+        {
+            if (op == "stream_start")
+            {
+                string reason = !MicReady() ? "endpoint_lost" : "user_stop";
+                if (!connection.TrySendJson(new { v = 1, op = "stream_stop", stream_id = 3, reason }))
+                    _connection?.Cancel();
+                if (reason == "endpoint_lost")
+                    Publish(s => s with { PhoneMic = StreamFlowState.ErrorActionRequired, PhoneMicConfig = null });
+            }
             return;
+        }
         switch (op)
         {
             case "stream_start":
                 if (ReadInt(json, "sample_rate") == 48000 && ReadInt(json, "channels") == 2 &&
                     ReadInt(json, "cfg_epoch") is >= 0 and <= 255 &&
                     TryReadConfig(json, connection.Kind, out var start))
-                {
-                    if (mic) incoming.Requested = true;
                     StartIncoming(connection, mic, start, now);
-                }
                 break;
             case "config_ack":
                 if (incoming.Receiving && incoming.Config is { } current &&

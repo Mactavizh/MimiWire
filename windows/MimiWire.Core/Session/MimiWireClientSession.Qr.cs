@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MimiWire.Core.Protocol;
+using MimiWire.Core.Transport;
 
 namespace MimiWire.Core.Session;
 
@@ -55,9 +56,15 @@ public sealed partial class MimiWireClientSession
         lock (_sync) ClearQrOffer();
     }
 
-    public async Task ConnectLanQrAsync(string host, int port, CancellationToken ct)
+    public Task ConnectLanQrAsync(string host, int port, CancellationToken ct) =>
+        ConnectQrAsync(TransportKind.LanUdp, host, port, ct);
+
+    public Task ConnectRndisQrAsync(string host, int tcpPort, CancellationToken ct) =>
+        ConnectQrAsync(TransportKind.UsbRndis, host, tcpPort, ct);
+
+    private async Task ConnectQrAsync(TransportKind kind, string host, int port, CancellationToken ct)
     {
-        var target = LanTarget(host, port);
+        var target = SplitUdpTarget(kind, host, port);
         QrAttempt attempt;
         lock (_sync)
         {

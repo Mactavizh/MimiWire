@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,6 +20,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.service.quicksettings.TileService
 import com.mimiwire.app.BuildConfig
 import com.mimiwire.app.R
 import com.mimiwire.app.audio.CaptureEngine
@@ -42,8 +44,6 @@ import com.mimiwire.app.telemetry.JsonlTelemetryWriter
 import com.mimiwire.app.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import java.net.Inet4Address
-import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
@@ -56,6 +56,7 @@ internal data class Dashboard(
     val listening: Boolean = false,
     val link: LinkInfo = LinkInfo(),
     val address: String = "127.0.0.1",
+    val addresses: List<LocalEndpointAddress> = emptyList(),
     val auth: CaptureAuth = CaptureAuth.NotRequested,
     val flow: StreamFlow = StreamFlow.Off,
     val mode: CaptureMode? = null,
@@ -109,6 +110,11 @@ internal object MimiWireRuntime {
     fun readPreferences(context: Context) {
         if (!MimiWireService.isRunning()) reconcilePendingVolume(context)
         state.update { it.copy(mute = prefs(context).getBoolean(Commands.MUTE_PHONE, false)) }
+    }
+
+    fun refreshLocalAddresses() {
+        val addresses = localEndpointAddresses()
+        state.update { it.copy(address = addresses.firstOrNull()?.address ?: "127.0.0.1", addresses = addresses) }
     }
 
     fun savePendingVolume(context: Context, volume: Int) {
@@ -196,7 +202,8 @@ class MimiWireService : Service() {
             if (++ticks % 10 == 0) {
                 server?.keepalive()
                 val stats = server?.stats()
-                state.update { it.copy(stats = stats, address = localAddress()) }
+                state.update { it.copy(stats = stats) }
+                MimiWireRuntime.refreshLocalAddresses()
                 if (stats != null && capture != null && server?.streamTarget1?.generation == capture.generation)
                     telemetry?.metrics(stats, capture.meter, streamId = 1)
                 val playback = server?.playbackEngine
@@ -318,7 +325,8 @@ class MimiWireService : Service() {
     private fun startServer() {
         if (server != null) return
         refreshForeground()
-        state.update { it.copy(listening = true, message = null, address = localAddress()) }
+        MimiWireRuntime.refreshLocalAddresses()
+        state.update { it.copy(listening = true, message = null) }
         lateinit var listener: MimiWireServer
         listener = MimiWireServer(identity, MimiWireRuntime.qr, Build.MODEL, BuildConfig.VERSION_NAME,
             onLink = { link -> main.post { if (server === listener) linkChanged(link) } },
@@ -362,6 +370,7 @@ class MimiWireService : Service() {
         listener.start()
         server = listener
         setDiscoveryLock(true)
+        requestTileUpdate()
     }
 
     private fun beginProjection(intent: Intent) {
@@ -579,6 +588,7 @@ class MimiWireService : Service() {
         val previous = state.value.micFlow
         state.update { it.copy(micFlow = flow) }
         telemetry?.state("stream3_flow", previous.name, flow.name, detail)
+        if (flow != previous) requestTileUpdate()
     }
 
     private fun updatePlayback() {
@@ -623,6 +633,7 @@ class MimiWireService : Service() {
                 activeConfig = config)
         }
         telemetry?.state("stream2_flow", before.stream2Flow.name, flow.name, listener.playbackState)
+        if (flow != before.stream2Flow) requestTileUpdate()
     }
 
     private fun applyMuteSetting() {
@@ -666,6 +677,7 @@ class MimiWireService : Service() {
             stopMicCapture()
         }
         updateNotification()
+        requestTileUpdate()
     }
 
     private fun setAuth(next: CaptureAuth, detail: String = "") {
@@ -678,6 +690,11 @@ class MimiWireService : Service() {
         val prior = state.value.flow
         state.update { it.copy(flow = next) }
         telemetry?.state("stream_flow", prior.name, next.name, detail)
+        if (next != prior) requestTileUpdate()
+    }
+
+    private fun requestTileUpdate() {
+        runCatching { TileService.requestListeningState(this, ComponentName(this, MimiWireTileService::class.java)) }
     }
 
     @Suppress("DEPRECATION")
@@ -779,7 +796,9 @@ class MimiWireService : Service() {
         setDiscoveryLock(false)
         telemetry?.close()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        state.update { Dashboard(mute = it.mute, excludeSelf = it.excludeSelf, message = it.message) }
+        state.update { Dashboard(address = it.address, addresses = it.addresses,
+            mute = it.mute, excludeSelf = it.excludeSelf, message = it.message) }
+        requestTileUpdate()
         super.onDestroy()
     }
 
@@ -824,15 +843,9 @@ class MimiWireService : Service() {
             val intent = Intent(context, MimiWireService::class.java).setAction(action)
             if (extras != null) intent.putExtras(extras)
             return runCatching {
-                if (running) context.startService(intent) else context.startForegroundService(intent)
-                true
+                val component = if (running) context.startService(intent) else context.startForegroundService(intent)
+                component != null
             }.getOrElse { false }
         }
-
-        private fun localAddress(): String = runCatching {
-            NetworkInterface.getNetworkInterfaces().toList().asSequence().filter { it.isUp && !it.isLoopback }
-                .flatMap { it.inetAddresses.toList().asSequence() }.filterIsInstance<Inet4Address>()
-                .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }?.hostAddress
-        }.getOrNull() ?: "127.0.0.1"
     }
 }

@@ -4,6 +4,22 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.2.21"
 }
 
+val releaseKeystoreRaw = providers.environmentVariable("MIMIWIRE_KEYSTORE_PATH").orNull?.trim().orEmpty()
+val releaseStorePassword = providers.environmentVariable("MIMIWIRE_KEYSTORE_PASS").orNull?.trim().orEmpty()
+val releaseKeyAlias = providers.environmentVariable("MIMIWIRE_KEY_ALIAS").orNull?.trim().orEmpty()
+val releaseKeyPassword = providers.environmentVariable("MIMIWIRE_KEY_PASS").orNull?.trim().orEmpty()
+val anyReleaseSigningVar = listOf(releaseKeystoreRaw, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).any { it.isNotEmpty() }
+val allReleaseSigningVars = listOf(releaseKeystoreRaw, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).all { it.isNotEmpty() }
+if (anyReleaseSigningVar && !allReleaseSigningVars) {
+    throw GradleException("Incomplete release signing configuration: set all of MIMIWIRE_KEYSTORE_PATH, MIMIWIRE_KEYSTORE_PASS, MIMIWIRE_KEY_ALIAS, and MIMIWIRE_KEY_PASS.")
+}
+val releaseKeystore = if (allReleaseSigningVars) {
+    rootProject.file(releaseKeystoreRaw).also {
+        if (!it.isFile) throw GradleException("MIMIWIRE_KEYSTORE_PATH does not point to an existing file: $releaseKeystoreRaw")
+    }
+} else null
+val hasReleaseSigning = releaseKeystore != null
+
 android {
     namespace = "com.mimiwire.app"
     compileSdk = 36
@@ -14,9 +30,28 @@ android {
         applicationId = "com.mimiwire.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "0.3.0"
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
 
     externalNativeBuild {
