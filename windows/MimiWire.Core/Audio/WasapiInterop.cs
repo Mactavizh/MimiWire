@@ -170,6 +170,7 @@ internal static unsafe partial class WasapiInterop
     internal const int Render = 0;
     internal const int Capture = 1;
     internal const int Multimedia = 1;
+    internal const int Communications = 2;
 
     [LibraryImport("ole32.dll")]
     internal static partial int CoInitializeEx(nint reserved, uint coinit);
@@ -191,6 +192,31 @@ internal static unsafe partial class WasapiInterop
         Guid iid = typeof(IMMDeviceEnumerator).GUID;
         Check(CoCreateInstance(in EnumeratorClass, 0, InProc, in iid, out nint instance));
         return Wrap<IMMDeviceEnumerator>(instance);
+    }
+
+    internal static string EndpointId(IMMDevice device)
+    {
+        Check(device.GetId(out nint id));
+        try { return Marshal.PtrToStringUni(id)!; }
+        finally { Marshal.FreeCoTaskMem(id); }
+    }
+
+    internal static string FriendlyName(IMMDevice device, string id)
+    {
+        Check(device.OpenPropertyStore(0, out nint properties));
+        var store = Wrap<IPropertyStore>(properties);
+        PropVariant value = default;
+        try
+        {
+            var key = new PropertyKey(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14);
+            Check(store.GetValue(in key, out value));
+            return value.Type == 31 ? Marshal.PtrToStringUni(value.String) ?? id : id;
+        }
+        finally
+        {
+            PropVariantClear(ref value);
+            Release(store);
+        }
     }
 
     internal static T Wrap<T>(nint instance) where T : class

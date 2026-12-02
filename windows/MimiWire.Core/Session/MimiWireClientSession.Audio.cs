@@ -10,16 +10,23 @@ public sealed partial class MimiWireClientSession
 {
     private Connection? _activeConnection;
     private PcAudioSender? _pcSender;
+    private PcAudioSender? _pcMicSender;
     private Task _pcStop = Task.CompletedTask;
+    private Task _pcMicStop = Task.CompletedTask;
     private string? _micEndpointId;
     private WasapiRenderer? _micRenderer;
     private Task? _micSelection;
     private EndpointStatus _micEndpoint = new(OutputEndpointState.EndpointMissing, null);
 
-    private sealed class PcAudioSender(Connection connection, bool syntheticTone)
+    private sealed class PcAudioSender(Connection connection, bool mic, bool syntheticTone, string? endpointId)
     {
         internal readonly Connection Connection = connection;
-        internal readonly WasapiLoopbackCapture Capture = new(syntheticTone);
+        internal readonly bool Mic = mic;
+        internal readonly byte StreamId = mic ? (byte)4 : (byte)2;
+        internal readonly bool SyntheticTone = syntheticTone;
+        internal readonly WasapiCapture Capture = mic
+            ? new WasapiMicCapture(endpointId, syntheticTone, connection.Transport.MediaDeadlineUs)
+            : new WasapiLoopbackCapture(syntheticTone, connection.Transport.MediaDeadlineUs);
         internal readonly float[] Samples = new float[960 * 2];
         internal readonly byte[] Payload = new byte[FrameCodec.Budget(connection.Transport.KeepaliveLink)];
         internal CoreEncoder? Encoder;
@@ -64,6 +71,8 @@ public sealed partial class MimiWireClientSession
                 return;
             if (_pcSender is { Config: not null } pc)
                 ConfigurePcAudio(pc, config);
+            if (_pcMicSender is { Config: not null } pcMic)
+                ConfigurePcAudio(pcMic, config);
             if (connection.Media.Receiving)
             {
                 connection.Media.PendingPresetProposal = null;
@@ -79,40 +88,79 @@ public sealed partial class MimiWireClientSession
 
     public Task StartPcAudioAsync(CancellationToken ct = default) => StartPcAudioAsync(false, ct);
 
-    public async Task StartPcAudioAsync(bool syntheticTone, CancellationToken ct = default)
+    public Task StartPcAudioAsync(bool syntheticTone, CancellationToken ct = default) =>
+        StartPcSenderAsync(mic: false, syntheticTone, ct);
+
+    public Task<IReadOnlyList<CaptureEndpoint>> EnumeratePcMicEndpointsAsync(CancellationToken ct = default) =>
+        WasapiMicCapture.EnumerateEndpointsAsync(ct);
+
+    public void SetPcMicEndpoint(string? endpointId)
+    {
+        if (endpointId is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Publish(s => s with { SelectedPcMicEndpointId = endpointId });
+        }
+    }
+
+    public Task StartPcMicAsync(CancellationToken ct = default) => StartPcMicAsync(false, ct);
+
+    public Task StartPcMicAsync(bool syntheticTone, CancellationToken ct = default) =>
+        StartPcSenderAsync(mic: true, syntheticTone, ct);
+
+    private int _pcAudioStopEpoch;
+    private int _pcMicStopEpoch;
+    private Task _pcCaptureDone = Task.CompletedTask;
+    private Task _pcMicCaptureDone = Task.CompletedTask;
+
+    private ref PcAudioSender? PcSender(bool mic) => ref (mic ? ref _pcMicSender : ref _pcSender);
+
+    private async Task StartPcSenderAsync(bool mic, bool syntheticTone, CancellationToken ct,
+        Connection? expectedConnection = null, int? expectedStopEpoch = null)
     {
         PcAudioSender sender;
         bool startedHere = false;
         while (true)
         {
-            Task stopping;
+            Task stopping, captureDone;
             lock (_sync)
             {
                 ct.ThrowIfCancellationRequested();
+                if (expectedConnection is not null && !ReferenceEquals(_activeConnection, expectedConnection))
+                    return;
+                if (expectedStopEpoch is int stopEpoch && (mic ? _pcMicStopEpoch : _pcAudioStopEpoch) != stopEpoch)
+                    return;
                 Connection connection = RequireConnection();
-                stopping = _pcStop;
-                if (stopping.IsCompleted)
+                stopping = mic ? _pcMicStop : _pcStop;
+                captureDone = mic ? _pcMicCaptureDone : _pcCaptureDone;
+                if (stopping.IsCompleted && captureDone.IsCompleted)
                 {
-                    if (_pcSender is null)
+                    if (PcSender(mic) is not { } existing)
                     {
-                        sender = _pcSender = new PcAudioSender(connection, syntheticTone);
-                        Publish(s => s with { PcSystem = StreamFlowState.Starting });
+                        sender = PcSender(mic) = new PcAudioSender(connection, mic, syntheticTone,
+                            _snapshot.SelectedPcMicEndpointId);
+                        PublishPcFlow(mic, StreamFlowState.Starting);
                         sender.Initialization = InitializePcAudioAsync(sender);
                         startedHere = true;
                     }
                     else
-                        sender = _pcSender;
+                        sender = existing;
                     break;
                 }
             }
-            await stopping.WaitAsync(ct).ConfigureAwait(false);
+            if (!stopping.IsCompleted)
+                await stopping.WaitAsync(ct).ConfigureAwait(false);
+            if (!captureDone.IsCompleted)
+                await captureDone.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         try { await sender.Initialization.WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested && startedHere)
         {
             lock (_sync)
-                if (ReferenceEquals(_pcSender, sender))
-                    StopPcAudioLocked("user_stop");
+                if (ReferenceEquals(PcSender(mic), sender))
+                    StopPcSenderLocked(mic, "user_stop");
             throw;
         }
     }
@@ -125,28 +173,29 @@ public sealed partial class MimiWireClientSession
             Task written;
             lock (_sync)
             {
-                if (!ReferenceEquals(_pcSender, sender))
+                if (!ReferenceEquals(PcSender(sender.Mic), sender))
                     throw new OperationCanceledException();
                 var connection = sender.Connection;
                 var config = AudioPresets.ResolveForTransport(_audioSettings, connection.Kind);
-                if (connection.LastPcConfig is { } last)
+                ref AudioStreamConfig? lastConfig = ref (sender.Mic ? ref connection.LastPcMicConfig : ref connection.LastPcConfig);
+                if (lastConfig is { } last)
                     config = WithNextEpoch(config, last);
-                sender.Encoder = new CoreEncoder(config.ToEncoder());
-                sender.Config = connection.LastPcConfig = config;
-                sender.ControlWritten = written = connection.SendJsonWritten(config.Control("stream_start", 2));
-                SendPcState(connection, "capturing_silent");
+                sender.Encoder = new CoreEncoder(config.ToEncoder() with { StreamId = sender.StreamId });
+                sender.Config = lastConfig = config;
+                sender.ControlWritten = written = connection.SendJsonWritten(config.Control("stream_start", sender.StreamId));
+                SendPcState(sender, "capturing_silent");
                 sender.LastAudibleUs = MonotonicClock.NowUs;
-                Publish(s => s with { PcAudioConfig = config });
+                PublishPcConfig(sender, config);
             }
             await written.ConfigureAwait(false);
         }
         catch
         {
             lock (_sync)
-                if (ReferenceEquals(_pcSender, sender))
+                if (ReferenceEquals(PcSender(sender.Mic), sender))
                 {
-                    StopPcAudioLocked("error");
-                    Publish(s => s with { PcSystem = StreamFlowState.ErrorRecoverable });
+                    StopPcSenderLocked(sender.Mic, "error");
+                    PublishPcFlow(sender.Mic, StreamFlowState.ErrorRecoverable);
                 }
             throw;
         }
@@ -154,68 +203,109 @@ public sealed partial class MimiWireClientSession
 
     public Task StopPcAudioAsync()
     {
-        lock (_sync) return StopPcAudioLocked("user_stop");
-    }
-
-    private Task StopPcAudioLocked(string? reason)
-    {
-        if (_pcSender is not { } sender)
-            return _pcStop;
-        _pcSender = null;
-        sender.Capture.Dispose();
-        Task? eos = null;
-        if (reason == "user_stop" && sender.Config is { } config && sender.ControlWritten.IsCompletedSuccessfully)
+        lock (_sync)
         {
-            var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var silence = sender.Samples.AsSpan(0, config.FrameMs * 96);
-            silence.Clear();
-            ulong deadline = MonotonicClock.NowUs + sender.Connection.Transport.MediaDeadlineUs;
-            if (QueuePcFrame(sender, silence, sender.NextTimestamp, deadline, 0x0c, written))
-                eos = written.Task;
+            _pcAudioStopEpoch++;
+            return StopPcAudioLocked("user_stop");
         }
-        sender.Encoder?.Dispose();
-        Publish(s => s with { PcSystem = StreamFlowState.Off, PcAudioConfig = null });
-        return _pcStop = FinishPcStopAsync(sender, reason, eos);
     }
 
-    private async Task FinishPcStopAsync(PcAudioSender sender, string? reason, Task? eos)
+    public Task StopPcMicAsync()
     {
+        lock (_sync)
+        {
+            _pcMicStopEpoch++;
+            return StopPcMicLocked("user_stop");
+        }
+    }
+
+    private Task StopPcAudioLocked(string? reason) => StopPcSenderLocked(mic: false, reason);
+
+    private Task StopPcMicLocked(string? reason) => StopPcSenderLocked(mic: true, reason);
+
+    private Task StopPcSenderLocked(bool mic, string? reason)
+    {
+        ref Task stopping = ref (mic ? ref _pcMicStop : ref _pcStop);
+        if (PcSender(mic) is not { } sender)
+            return stopping;
+        PcSender(mic) = null;
+        if (mic) _pcMicCaptureDone = sender.Capture.Completion;
+        else _pcCaptureDone = sender.Capture.Completion;
+        sender.Capture.Dispose();
+        Publish(s => mic
+            ? s with { PcMic = StreamFlowState.Off, PcMicConfig = null }
+            : s with { PcSystem = StreamFlowState.Off, PcAudioConfig = null });
+        return stopping = FinishPcStopAsync(sender, reason);
+    }
+
+    private async Task FinishPcStopAsync(PcAudioSender sender, string? reason)
+    {
+        Task captureStopped = sender.Capture.Completion.WaitAsync(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+        Task? eos = null;
+        try
+        {
+            if (reason == "user_stop" && sender.Config is { } config)
+            {
+                await sender.ControlWritten.WaitAsync(TimeSpan.FromMilliseconds(20), CancellationToken.None)
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                lock (_sync)
+                    if (sender.ControlWritten.IsCompletedSuccessfully && ReferenceEquals(_activeConnection, sender.Connection))
+                    {
+                        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var silence = sender.Samples.AsSpan(0, config.FrameMs * 96);
+                        silence.Clear();
+                        ulong deadline = MonotonicClock.NowUs + sender.Connection.Transport.MediaDeadlineUs;
+                        if (QueuePcFrame(sender, silence, sender.NextTimestamp, deadline, 0x0c, written))
+                            eos = written.Task;
+                    }
+            }
+        }
+        finally { sender.Encoder?.Dispose(); }
         if (eos is not null)
             await eos.WaitAsync(TimeSpan.FromMicroseconds(sender.Connection.Transport.MediaDeadlineUs + 10_000),
                 CancellationToken.None)
                 .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Task? stopWritten = null;
         lock (_sync)
             if (reason is not null && sender.Config is not null && ReferenceEquals(_activeConnection, sender.Connection))
-                sender.Connection.TrySendJson(new { v = 1, op = "stream_stop", stream_id = 2, reason });
-        await sender.Capture.Completion.WaitAsync(TimeSpan.FromMilliseconds(100), CancellationToken.None)
-            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            {
+                var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (sender.Connection.TrySendJson(new { v = 1, op = "stream_stop", stream_id = sender.StreamId, reason }, written))
+                    stopWritten = written.Task;
+                else
+                    _connection?.Cancel();
+            }
+        if (stopWritten is not null)
+            await stopWritten.WaitAsync(TimeSpan.FromMilliseconds(40), CancellationToken.None)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await captureStopped.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
-    private void PumpPcAudio(Connection connection, ulong now)
+    private void PumpPcAudio(PcAudioSender? sender, Connection connection, ulong now)
     {
-        if (_pcSender is not { } sender || sender.Connection != connection || sender.Config is not { } config ||
+        if (sender is null || sender.Connection != connection || sender.Config is not { } config ||
             !sender.ControlWritten.IsCompletedSuccessfully)
             return;
         if (sender.Capture.Completion.IsFaulted)
         {
-            StopPcAudioLocked("error");
-            Publish(s => s with { PcSystem = StreamFlowState.ErrorRecoverable,
-                StatusMessage = "Windows system audio capture stopped" });
+            StopPcSenderLocked(sender.Mic, "error");
+            PublishPcFlow(sender.Mic, StreamFlowState.ErrorRecoverable,
+                sender.Mic ? "Windows microphone capture stopped" : "Windows system audio capture stopped");
             return;
         }
         Span<float> stereo = sender.Samples.AsSpan(0, config.FrameMs * 96);
         int sent = 0;
-        while (sent < 4 && sender.Capture.TryReadFrame(stereo, config.FrameMs, now, connection.Transport.MediaDeadlineUs,
+        while (sent < 4 && sender.Capture.TryReadFrame(stereo, config.FrameMs, now,
             out ulong timestamp, out ulong deadline, out bool silent))
         {
             sent++;
             sender.NextTimestamp = timestamp + (ulong)config.FrameMs * 48;
             QueuePcFrame(sender, stereo, timestamp, deadline, silent ? (byte)4 : (byte)0);
             var next = DetectAudioFlow(Math.Max(sender.Capture.RmsL, sender.Capture.RmsR), now, ref sender.LastAudibleUs);
-            if (next is { } flow && _snapshot.PcSystem != flow)
+            if (next is { } flow && (sender.Mic ? _snapshot.PcMic : _snapshot.PcSystem) != flow)
             {
-                SendPcState(connection, flow == StreamFlowState.ActiveAudible ? "active" : "capturing_silent");
-                Publish(s => s with { PcSystem = flow });
+                SendPcState(sender, flow == StreamFlowState.ActiveAudible ? "active" : "capturing_silent");
+                PublishPcFlow(sender.Mic, flow);
             }
         }
     }
@@ -224,7 +314,7 @@ public sealed partial class MimiWireClientSession
         ulong deadline, byte flags, TaskCompletionSource? written = null)
     {
         Connection connection = sender.Connection;
-        long sequence = connection.Codec.Reserve(2);
+        long sequence = connection.Codec.Reserve(sender.StreamId);
         MwStatus status = sender.Encoder!.Encode(stereo, timestamp, (uint)sequence, sender.Payload, out var header);
         if (status != MwStatus.Ok)
             return false;
@@ -247,28 +337,40 @@ public sealed partial class MimiWireClientSession
             {
                 if (sender.Encoder!.UpdateBitrate((uint)next.BitrateKbps * 1000) != MwStatus.Ok)
                 {
-                    ReportConfigError(sender.Connection, 2);
+                    ReportConfigError(sender.Connection, sender.StreamId);
                     return;
                 }
             }
             else
             {
-                var encoder = new CoreEncoder(next.ToEncoder());
+                var encoder = new CoreEncoder(next.ToEncoder() with { StreamId = sender.StreamId });
                 sender.Encoder!.Dispose();
                 sender.Encoder = encoder;
             }
         }
         sender.SyncPending |= codecChanged;
-        sender.ControlWritten = sender.Connection.SendJsonWritten(next.Control("config_ack", 2));
-        sender.Config = sender.Connection.LastPcConfig = next;
-        Publish(s => s with { PcAudioConfig = next });
+        sender.ControlWritten = sender.Connection.SendJsonWritten(next.Control("config_ack", sender.StreamId));
+        sender.Config = next;
+        if (sender.Mic)
+            sender.Connection.LastPcMicConfig = next;
+        else
+            sender.Connection.LastPcConfig = next;
+        PublishPcConfig(sender, next);
     }
 
     private static AudioStreamConfig WithNextEpoch(AudioStreamConfig requested, AudioStreamConfig current) =>
         requested with { ConfigEpoch = unchecked((byte)(current.ConfigEpoch + (current.Codec == requested.Codec ? 0 : 1))) };
 
-    private static void SendPcState(Connection connection, string state) =>
-        connection.SendJson(new { v = 1, op = "stream_state", stream_id = 2, state, detail = "" });
+    private void PublishPcConfig(PcAudioSender sender, AudioStreamConfig config) =>
+        Publish(s => sender.Mic ? s with { PcMicConfig = config } : s with { PcAudioConfig = config });
+
+    private void PublishPcFlow(bool mic, StreamFlowState flow, string? status = null) =>
+        Publish(s => mic
+            ? s with { PcMic = flow, StatusMessage = status ?? s.StatusMessage }
+            : s with { PcSystem = flow, StatusMessage = status ?? s.StatusMessage });
+
+    private static void SendPcState(PcAudioSender sender, string state) =>
+        sender.Connection.SendJson(new { v = 1, op = "stream_state", stream_id = sender.StreamId, state, detail = "" });
 
     private static void ReportConfigError(Connection connection, int streamId) => connection.SendJson(new
     {

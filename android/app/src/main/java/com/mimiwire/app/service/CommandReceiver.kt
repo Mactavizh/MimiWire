@@ -24,6 +24,9 @@ internal object Commands {
     const val MIC_START = "mic_start"
     const val MIC_STOP = "mic_stop"
     const val STREAM2_STOP = "stream2_stop"
+    const val STREAM4_STOP = "stream4_stop"
+    const val STREAM4_RECORD_START = "stream4_record_start"
+    const val STREAM4_RECORD_STOP = "stream4_record_stop"
     const val CONFIG_PROPOSE = "config_propose"
     const val CAPTURE_WAITING = "capture_waiting"
     const val CAPTURE_CANCELLED = "capture_cancelled"
@@ -44,7 +47,7 @@ internal object Commands {
     const val GRANT = "projection_grant"
     const val DEBUG_TOKEN = "debug_token"
     val adb = setOf(START_SERVER, STOP_SERVER, CAPTURE_START, ROOT_CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP,
-        AUTO_SAS, ARM_QR, MIC_START, MIC_STOP, STREAM2_STOP)
+        AUTO_SAS, ARM_QR, MIC_START, MIC_STOP, STREAM2_STOP, STREAM4_STOP, STREAM4_RECORD_START, STREAM4_RECORD_STOP)
 }
 
 /** Declared only in debug builds and callable by adb shell via the platform DUMP permission. */

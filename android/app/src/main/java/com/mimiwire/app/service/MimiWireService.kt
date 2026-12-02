@@ -20,6 +20,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -31,11 +32,13 @@ import com.mimiwire.app.audio.CaptureMeter
 import com.mimiwire.app.audio.IAudioSource
 import com.mimiwire.app.audio.MediaProjectionAudioSource
 import com.mimiwire.app.audio.MicAudioSource
+import com.mimiwire.app.audio.PlaybackEngine
 import com.mimiwire.app.audio.ReceiverStats
 import com.mimiwire.app.audio.RootSubmixAudioSource
 import com.mimiwire.app.audio.StreamAudioConfig
 import com.mimiwire.app.audio.SyntheticToneAudioSource
 import com.mimiwire.app.audio.ToneGenerator
+import com.mimiwire.app.audio.WavRecorder
 import com.mimiwire.app.crypto.FileIdentityStore
 import com.mimiwire.app.crypto.QrPairing
 import com.mimiwire.app.crypto.SasChallenge
@@ -48,6 +51,7 @@ import com.mimiwire.app.telemetry.JsonlTelemetryWriter
 import com.mimiwire.app.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.File
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
@@ -80,6 +84,11 @@ internal data class Dashboard(
     val stream2Meter: CaptureMeter? = null,
     val stream2Stats: ReceiverStats? = null,
     val stream2Muted: Boolean = false,
+    val stream4Flow: StreamFlow = StreamFlow.Off,
+    val stream4Meter: CaptureMeter? = null,
+    val stream4Stats: ReceiverStats? = null,
+    val stream4Muted: Boolean = false,
+    val stream4RecordingPath: String? = null,
     val micAuth: CaptureAuth = CaptureAuth.NotRequested,
     val micFlow: StreamFlow = StreamFlow.Off,
     val micMeter: CaptureMeter? = null,
@@ -157,6 +166,10 @@ internal object MimiWireRuntime {
         state.update { it.copy(stream2Muted = enabled) }
     }
 
+    fun setStream4Muted(enabled: Boolean) {
+        state.update { it.copy(stream4Muted = enabled) }
+    }
+
     fun error(message: String) { state.update { it.copy(message = message) } }
 }
 
@@ -177,7 +190,10 @@ class MimiWireService : Service() {
     private var micSynthetic = false
     private var micProcessingActive = "voice"
     private var playbackWasActive = false
-    private var playbackError = false
+    private var playbackWasGuarded = false
+    private var playbackError2 = false
+    private var playbackError4 = false
+    private var stream4Recording: Pair<PlaybackEngine, WavRecorder>? = null
     private val sasAuthorization = AtomicLong()
     private val rootChecking = AtomicBoolean()
     private var btReceiverRegistered = false
@@ -229,6 +245,8 @@ class MimiWireService : Service() {
                     telemetry?.metrics(stats, capture.meter, streamId = 1)
                 val playback = server?.playbackEngine
                 if (playback != null) server?.stats(2)?.let { telemetry?.metrics(it, playback.meter, 2, playback.stats) }
+                val monitor = server?.playbackEngine4
+                if (monitor != null) server?.stats(4)?.let { telemetry?.metrics(it, monitor.meter, 4, monitor.stats) }
                 if (mic != null && server?.streamTarget3?.generation == mic.generation)
                     server?.stats(3)?.let { telemetry?.metrics(it, mic.meter, 3) }
                 if (mic != null && !micSynthetic && !hasMicPermission()) micWaiting("mic_permission_denied", CaptureAuth.Denied)
@@ -253,6 +271,12 @@ class MimiWireService : Service() {
             btReceiverRegistered = true
         }
         probeRootAvailability(force = false)
+        getExternalFilesDir(Environment.DIRECTORY_MUSIC)?.let { musicDir ->
+            val recDir = File(musicDir, "MimiWire")
+            thread(name = "mw-wav-recover", isDaemon = true) {
+                runCatching { WavRecorder.recoverInterruptedRecordings(recDir) }
+            }
+        }
         main.postDelayed(poll, 100)
     }
 
@@ -326,6 +350,12 @@ class MimiWireService : Service() {
                 }
                 Commands.MIC_STOP -> stopMicCapture()
                 Commands.STREAM2_STOP -> server?.sendStreamStop(2, "user_stop")
+                Commands.STREAM4_STOP -> {
+                    stopStream4Recording()
+                    server?.sendStreamStop(4, "user_stop")
+                }
+                Commands.STREAM4_RECORD_START -> startStream4Recording()
+                Commands.STREAM4_RECORD_STOP -> stopStream4Recording()
                 Commands.CONFIG_PROPOSE -> {
                     val config = StreamAudioConfig(
                         codec = intent.getStringExtra("codec").orEmpty(),
@@ -335,7 +365,7 @@ class MimiWireService : Service() {
                         redDepth = intent.getIntExtra("red_depth", -1),
                     )
                     val id = intent.getIntExtra("stream_id", -1)
-                    if (id in 1..3) server?.proposeStreamConfig(id, config)
+                    if (id in 1..4) server?.proposeStreamConfig(id, config)
                 }
                 Commands.TONE_START -> {
                     if (MimiWireRuntime.stream2Active && source?.excludeAppUid == false) {
@@ -418,6 +448,10 @@ class MimiWireService : Service() {
                         updateNotification()
                     }
                 }
+            },
+            isStreamMuted = { id ->
+                val snap = state.value
+                if (id == 4) snap.stream4Muted else snap.stream2Muted
             })
         listener.start()
         server = listener
@@ -460,12 +494,12 @@ class MimiWireService : Service() {
         if (engine != null && state.value.mode == CaptureMode.RootSubmix) return
         val listener = server ?: return
         if (listener.hasActiveOrClosingPlayback()) {
-            MimiWireRuntime.error("电脑声音回放（Stream 2）进行中，无法同时开启 Root 专业捕获以防声音回传；请先停止电脑回放或改用标准捕获模式。")
+            MimiWireRuntime.error("电脑音频回放或麦克风监听进行中，无法同时开启 Root 专业捕获以防声音回传；请先停止电脑回放和监听或改用标准捕获模式。")
             return
         }
         stopCapture()
         if (!listener.tryAcquireRootCapture()) {
-            MimiWireRuntime.error("电脑声音回放（Stream 2）进行中，无法同时开启 Root 专业捕获以防声音回传；请先停止电脑回放或改用标准捕获模式。")
+            MimiWireRuntime.error("电脑音频回放或麦克风监听进行中，无法同时开启 Root 专业捕获以防声音回传；请先停止电脑回放和监听或改用标准捕获模式。")
             return
         }
         try {
@@ -682,21 +716,61 @@ class MimiWireService : Service() {
         if (flow != previous) requestTileUpdate()
     }
 
-    private fun updatePlayback() {
-        val listener = server ?: return
-        val playback = listener.playbackEngine
-        val failure = playback?.failure
-        if (failure != null) {
-            playbackError = true
-            MimiWireRuntime.error(failure)
-            listener.sendStreamStop(2, "error")
+    private fun startStream4Recording() {
+        val playback = server?.playbackEngine4
+        if (playback == null || playback.failure != null) {
+            MimiWireRuntime.error("请先开启电脑麦克风监听")
             return
         }
-        val active = playback != null
-        if (active != playbackWasActive) {
+        val current = stream4Recording
+        if (current?.first === playback && current.second.isRecording) return
+        stopStream4Recording()
+        val music = checkNotNull(getExternalFilesDir(Environment.DIRECTORY_MUSIC)) { "无法访问录音存储目录" }
+        val file = File(music, "MimiWire/pc-mic-${System.currentTimeMillis()}.wav")
+        val recorder = WavRecorder(file)
+        stream4Recording = playback to recorder
+        playback.recorder = recorder
+        state.update { it.copy(stream4RecordingPath = recorder.filePath) }
+    }
+
+    private fun stopStream4Recording() {
+        val (playback, recorder) = stream4Recording ?: return
+        stream4Recording = null
+        playback.recorder = null
+        recorder.stop()
+        state.update { it.copy(stream4RecordingPath = null) }
+        thread(name = "mw-wav-close", isDaemon = true) {
+            recorder.close()
+            recorder.failure?.let { error ->
+                main.post {
+                    if (!destroyed) MimiWireRuntime.error("录制 WAV 失败：${error.message.orEmpty()}")
+                }
+            }
+        }
+    }
+
+    private fun updatePlayback() {
+        val listener = server ?: return
+        fun workingPlayback(streamId: Int): PlaybackEngine? {
+            val playback = listener.playbackEngine(streamId) ?: return null
+            val failure = playback.failure
+            if (streamId == 2) playbackError2 = failure != null else playbackError4 = failure != null
+            if (failure == null) return playback
+            MimiWireRuntime.error(failure)
+            listener.sendStreamStop(streamId, "error")
+            return null
+        }
+
+        val playback = workingPlayback(2)
+        val monitor = workingPlayback(4)
+        stream4Recording?.let { (owner, recorder) ->
+            if (owner !== monitor || !recorder.isRecording) stopStream4Recording()
+        }
+        val active = playback != null || monitor != null
+        val activeChanged = active != playbackWasActive
+        if (activeChanged) {
             playbackWasActive = active
             if (active) {
-                playbackError = false
                 if (source?.excludeAppUid == false) {
                     if (state.value.tone) {
                         tone.close()
@@ -705,27 +779,38 @@ class MimiWireService : Service() {
                     MimiWireRuntime.error("电脑回放已从手机媒体共享中排除，并已关闭本机测试音以防止回传")
                 }
             }
-            applyVolume(engine != null && captureMute)
-            if (foreground) refreshForeground()
         }
+        val guarded = listener.hasActiveOrClosingPlayback()
+        if (activeChanged || guarded != playbackWasGuarded) applyVolume(engine != null && captureMute)
+        playbackWasGuarded = guarded
+
         val before = state.value
         playback?.muted = before.stream2Muted
-        val flow = when {
-            playbackError -> StreamFlow.ErrorRecoverable
-            listener.playbackState == "waiting_auth" -> StreamFlow.WaitingAuth
+        monitor?.muted = before.stream4Muted
+        val state2 = listener.playbackState
+        val state4 = listener.playbackState4
+        val flow2 = playbackFlow(playback, state2, playbackError2)
+        val flow4 = playbackFlow(monitor, state4, playbackError4)
+        val config = listener.streamTarget1?.format?.config ?: listener.streamTarget3?.format?.config
+            ?: playback?.format?.config ?: monitor?.format?.config ?: StreamAudioConfig.DEFAULT
+        state.update {
+            it.copy(stream2Flow = flow2, stream2Meter = playback?.meter, stream2Stats = playback?.stats,
+                stream4Flow = flow4, stream4Meter = monitor?.meter, stream4Stats = monitor?.stats, activeConfig = config)
+        }
+        if (activeChanged && foreground) refreshForeground()
+        telemetry?.state("stream2_flow", before.stream2Flow.name, flow2.name, state2)
+        telemetry?.state("stream4_flow", before.stream4Flow.name, flow4.name, state4)
+        if (flow2 != before.stream2Flow || flow4 != before.stream4Flow) requestTileUpdate()
+    }
+
+    private fun playbackFlow(playback: PlaybackEngine?, playbackState: String, error: Boolean): StreamFlow =
+        when {
+            error -> StreamFlow.ErrorRecoverable
+            playbackState == "waiting_auth" -> StreamFlow.WaitingAuth
             playback == null -> StreamFlow.Off
-            listener.playbackState == "capturing_silent" || playback.meter.silent -> StreamFlow.ActiveSilent
+            playbackState == "capturing_silent" || playback.meter.silent -> StreamFlow.ActiveSilent
             else -> StreamFlow.ActiveAudible
         }
-        val config = listener.streamTarget1?.format?.config ?: listener.streamTarget3?.format?.config
-            ?: playback?.format?.config ?: StreamAudioConfig.DEFAULT
-        state.update {
-            it.copy(stream2Flow = flow, stream2Meter = playback?.meter, stream2Stats = playback?.stats,
-                activeConfig = config)
-        }
-        telemetry?.state("stream2_flow", before.stream2Flow.name, flow.name, listener.playbackState)
-        if (flow != before.stream2Flow) requestTileUpdate()
-    }
 
     private fun applyMuteSetting() {
         if (engine == null) return
@@ -851,6 +936,8 @@ class MimiWireService : Service() {
                 } + " · 媒体音频共享"
             dashboard.tone -> "440 Hz 本机测试音"
             dashboard.micMeter != null -> "麦克风音频共享"
+            dashboard.stream4Meter != null && dashboard.stream2Meter != null -> "正在播放电脑音频并监听电脑麦克风"
+            dashboard.stream4Meter != null -> "正在监听电脑麦克风"
             dashboard.stream2Meter != null -> "正在播放电脑音频"
             dashboard.link.peer != null -> "已连接 ${dashboard.link.peer}"
             else -> "等待电脑连接"
@@ -865,6 +952,8 @@ class MimiWireService : Service() {
             .addAction(Notification.Action.Builder(null, "停止", notificationAction(2, Commands.STOP_SERVER)).build())
         if (dashboard.stream2Meter != null) {
             builder.addAction(Notification.Action.Builder(null, "停止电脑播放", notificationAction(3, Commands.STREAM2_STOP)).build())
+        } else if (dashboard.stream4Meter != null) {
+            builder.addAction(Notification.Action.Builder(null, "停止电脑麦克风监听", notificationAction(4, Commands.STREAM4_STOP)).build())
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -886,6 +975,7 @@ class MimiWireService : Service() {
         }
         stopCapture(shuttingDown = true)
         stopMicCapture(refresh = false)
+        stopStream4Recording()
         applyVolume(false)
         runCatching { tone.close() }
         state.value.sas?.resolve(false)

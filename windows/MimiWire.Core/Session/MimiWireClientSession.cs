@@ -77,9 +77,11 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             var endpoint = Volatile.Read(ref _endpoint);
             var micEndpoint = Volatile.Read(ref _micEndpoint);
             var capture = _pcSender?.Capture;
+            var pcMic = _pcMicSender?.Capture;
             return _snapshot with { PeakL = peaks.Left, PeakR = peaks.Right,
                 OutputEndpointState = endpoint.State, ActiveOutputEndpoint = endpoint.Endpoint,
                 PcPeakL = capture?.PeakL ?? 0, PcPeakR = capture?.PeakR ?? 0,
+                PcMicPeakL = pcMic?.PeakL ?? 0, PcMicPeakR = pcMic?.PeakR ?? 0,
                 MicPeakL = micPeaks.Left, MicPeakR = micPeaks.Right,
                 MicOutputEndpointState = micEndpoint.State, ActiveMicEndpoint = micEndpoint.Endpoint };
         }
@@ -133,6 +135,98 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             async token => await BluetoothRfcommTransport.ConnectAsync(address, token).ConfigureAwait(false)),
             autoAcceptSas, null, ct);
 
+    public async Task SwitchTransportAsync(TransportKind nextKind, string address, int port = 49160,
+        bool autoAcceptSas = false, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(address);
+        address = address.Trim();
+        if (nextKind is TransportKind.LanUdp or TransportKind.UsbRndis)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
+        }
+        ValidateAutoSas(autoAcceptSas);
+        ct.ThrowIfCancellationRequested();
+        Task? oldRun;
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            oldRun = _run;
+        }
+
+        string? rndisConnectHost = null;
+        switch (nextKind)
+        {
+            case TransportKind.UsbAdb:
+                var adbDevices = await ListAdbDevicesAsync(ct).ConfigureAwait(false);
+                if (!adbDevices.Any(device => device.IsConnected && device.Serial == address))
+                    throw new IOException($"ADB device '{address}' is unavailable.");
+                break;
+            case TransportKind.BtRfcomm:
+                if (!BluetoothRfcommTransport.TryParseAddress(address, out ulong mac))
+                    throw new IOException("Invalid Bluetooth MAC address.");
+                var bluetoothDevices = await ListBluetoothDevicesAsync(ct).ConfigureAwait(false);
+                if (!bluetoothDevices.Any(device => BluetoothRfcommTransport.TryParseAddress(device.Address, out ulong paired) &&
+                    paired == mac))
+                    throw new IOException($"Bluetooth device '{address}' is unavailable.");
+                break;
+            case TransportKind.UsbRndis:
+            case TransportKind.LanUdp:
+                if (Uri.CheckHostName(address) == UriHostNameType.Unknown)
+                    throw new ArgumentException("Invalid phone hostname or IP address.", nameof(address));
+                if (nextKind == TransportKind.UsbRndis)
+                {
+                    rndisConnectHost = await Task.Run(() => RndisDetector.ResolveRndisAddress(address), ct).ConfigureAwait(false)
+                        ?? throw new IOException("Selected host does not route over an active USB RNDIS adapter.");
+                }
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(nextKind));
+        }
+
+        bool restorePcAudio, pcAudioTone, restorePcMic, pcMicTone;
+        string? originalFingerprint;
+        int audioStopEpoch, micStopEpoch;
+        Task disconnect;
+        lock (_sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_run != oldRun || (_run is { IsCompleted: false } && _connection!.IsCancellationRequested))
+                throw new InvalidOperationException("The connection changed during transport pre-flight.");
+            originalFingerprint = _activeConnection?.Fingerprint;
+            restorePcAudio = _pcSender is not null;
+            pcAudioTone = _pcSender?.SyntheticTone ?? false;
+            restorePcMic = _pcMicSender is not null;
+            pcMicTone = _pcMicSender?.SyntheticTone ?? false;
+            audioStopEpoch = _pcAudioStopEpoch;
+            micStopEpoch = _pcMicStopEpoch;
+            disconnect = DisconnectAsync();
+        }
+        await disconnect.ConfigureAwait(false);
+        await (nextKind switch
+        {
+            TransportKind.UsbAdb => ConnectAdbAsync(address, autoAcceptSas, ct),
+            TransportKind.BtRfcomm => ConnectBluetoothAsync(address, autoAcceptSas, ct),
+            TransportKind.UsbRndis => ConnectAsync(SplitUdpTarget(TransportKind.UsbRndis, address, port, rndisConnectHost),
+                autoAcceptSas, null, ct),
+            _ => ConnectLanAsync(address, port, autoAcceptSas, ct)
+        }).ConfigureAwait(false);
+        Connection? restoredConnection;
+        bool doRestoreAudio, doRestoreMic;
+        lock (_sync)
+        {
+            restoredConnection = _activeConnection;
+            bool samePeer = restoredConnection is not null && originalFingerprint is not null &&
+                string.Equals(restoredConnection.Fingerprint, originalFingerprint, StringComparison.Ordinal);
+            doRestoreAudio = restorePcAudio && samePeer && _pcAudioStopEpoch == audioStopEpoch;
+            doRestoreMic = restorePcMic && samePeer && _pcMicStopEpoch == micStopEpoch;
+        }
+        await Task.WhenAll(
+            doRestoreAudio ? StartPcSenderAsync(mic: false, pcAudioTone, ct, restoredConnection, audioStopEpoch) : Task.CompletedTask,
+            doRestoreMic ? StartPcSenderAsync(mic: true, pcMicTone, ct, restoredConnection, micStopEpoch) : Task.CompletedTask).ConfigureAwait(false);
+    }
+
     private static string FormatLocator(TransportKind kind, string address, int port) => kind switch
     {
         TransportKind.UsbAdb => $"adb:{address}",
@@ -147,13 +241,14 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             ? BluetoothRfcommTransport.FormatAddress(parsed).ToLowerInvariant()
             : throw new ArgumentException("Invalid Bluetooth MAC address.", nameof(address));
 
-    private static Target SplitUdpTarget(TransportKind kind, string host, int port)
+    private static Target SplitUdpTarget(TransportKind kind, string host, int port, string? connectHost = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(host);
         ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
+        string dialHost = connectHost ?? host;
         return new Target(FormatLocator(kind, host, port), kind,
-            async token => await LanSplitTransport.ConnectAsync(host, port, token,
+            async token => await LanSplitTransport.ConnectAsync(dialHost, port, token,
                 requireRndis: kind == TransportKind.UsbRndis).ConfigureAwait(false));
     }
 
@@ -172,8 +267,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     private async Task ConnectAsync(Target target, bool autoAcceptSas, QrAttempt? qr, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (autoAcceptSas && !_identity.IsEphemeral)
-            throw new InvalidOperationException("Automatic SAS acceptance requires an in-memory ephemeral test session.");
+        ValidateAutoSas(autoAcceptSas);
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task run;
         lock (_sync)
@@ -198,6 +292,12 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             await run.ConfigureAwait(false);
             throw;
         }
+    }
+
+    private void ValidateAutoSas(bool autoAcceptSas)
+    {
+        if (autoAcceptSas && !_identity.IsEphemeral)
+            throw new InvalidOperationException("Automatic SAS acceptance requires an in-memory ephemeral test session.");
     }
 
     public void ConfirmSas(bool accept)
@@ -404,6 +504,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _telemetry.Transition("stream_flow", previous.PhoneMedia, s.PhoneMedia, s.StatusMessage);
             _telemetry.Transition("output_endpoint", previous.OutputEndpointState, s.OutputEndpointState, s.StatusMessage);
             _telemetry.Transition("pc_system_flow", previous.PcSystem, s.PcSystem, s.StatusMessage);
+            _telemetry.Transition("pc_mic_flow", previous.PcMic, s.PcMic, s.StatusMessage);
             _telemetry.Transition("phone_mic_flow", previous.PhoneMic, s.PhoneMic, s.StatusMessage);
             _telemetry.Transition("mic_auth", previous.PeerMicAuthState, s.PeerMicAuthState, s.StatusMessage);
         }

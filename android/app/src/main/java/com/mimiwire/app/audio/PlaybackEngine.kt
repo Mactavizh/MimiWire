@@ -12,7 +12,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 
-internal class PlaybackEngine(initial: StreamFormat, bluetooth: Boolean = false) : AutoCloseable {
+internal class PlaybackEngine(
+    initial: StreamFormat,
+    bluetooth: Boolean = false,
+    private val streamId: Int = 2,
+    initialMuted: Boolean = false,
+) : AutoCloseable {
     private data class Binding(val format: StreamFormat, val generation: Long)
     private data class Packet(val generation: Long, val header: ByteArray, val payload: ByteArray, val arrivalUs: Long)
 
@@ -31,7 +36,8 @@ internal class PlaybackEngine(initial: StreamFormat, bluetooth: Boolean = false)
     }
     @Volatile private var binding = Binding(initial, 0)
     @Volatile private var dspGeneration = 0L
-    @Volatile var muted = false
+    @Volatile var muted = initialMuted
+    @Volatile var recorder: WavRecorder? = null
     @Volatile var linearGain = 1f
         set(value) { field = if (value.isFinite()) value.coerceIn(0f, 4f) else 1f }
     @Volatile var stats: ReceiverStats? = null
@@ -120,6 +126,8 @@ internal class PlaybackEngine(initial: StreamFormat, bluetooth: Boolean = false)
             if (dspGeneration != generation) pcm.fill(0f)
             else check(receiver.pullAudio(pcm, BLOCK_FRAMES, played, us) == 0)
             if (binding.generation != generation) continue
+            // Record the decoded signal before speaker gain or mute.
+            recorder?.offerPcmFloat(pcm, pcm.size)
             val gain = if (muted) 0f else linearGain
             for (i in pcm.indices) {
                 val sample = pcm[i] * gain
@@ -142,7 +150,7 @@ internal class PlaybackEngine(initial: StreamFormat, bluetooth: Boolean = false)
             run()
         } catch (error: Exception) {
             if (active.compareAndSet(true, false)) {
-                failure = error.message ?: "Stream 2 playback failed"
+                failure = error.message ?: "Stream $streamId playback failed"
                 LockSupport.unpark(dsp)
                 runCatching { track.pause() }
             }

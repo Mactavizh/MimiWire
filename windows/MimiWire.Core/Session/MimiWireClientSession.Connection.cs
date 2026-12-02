@@ -33,6 +33,7 @@ public sealed partial class MimiWireClientSession
         internal long LastPongUs = (long)MonotonicClock.NowUs;
         internal double RttMs = -1;
         internal AudioStreamConfig? LastPcConfig;
+        internal AudioStreamConfig? LastPcMicConfig;
 
         internal void SendJson<T>(T value)
         {
@@ -221,12 +222,12 @@ public sealed partial class MimiWireClientSession
         }
         finally
         {
-            Task stopPc;
+            Task stopSenders;
             lock (_sync)
             {
                 if (ReferenceEquals(_activeConnection, connection))
                     _activeConnection = null;
-                stopPc = StopPcAudioLocked(null);
+                stopSenders = Task.WhenAll(StopPcAudioLocked(null), StopPcMicLocked(null));
                 _pump.Active = false;
                 if (connection is not null)
                 {
@@ -237,7 +238,7 @@ public sealed partial class MimiWireClientSession
             }
             await work.CancelAsync().ConfigureAwait(false);
             await Task.WhenAll(background).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            await stopPc.ConfigureAwait(false);
+            await stopSenders.ConfigureAwait(false);
             try
             {
                 if (connection is not null)
@@ -346,7 +347,8 @@ public sealed partial class MimiWireClientSession
                     PublishMicEndpointRecovery();
                     if (ReferenceEquals(_activeConnection, connection))
                     {
-                        PumpPcAudio(connection, now);
+                        PumpPcAudio(_pcSender, connection, now);
+                        PumpPcAudio(_pcMicSender, connection, now);
                         ProcessIncomingAudio(connection, now);
                     }
                 }
@@ -383,7 +385,8 @@ public sealed partial class MimiWireClientSession
                 TxDroppedExpired = connection.Transport.Expired, TxWriteBlockP99Ms = connection.Transport.WriteBlockP99Ms,
                 PeakL = peaks.Left, PeakR = peaks.Right, MicReceiverStats = micStats,
                 MicPeakL = micPeaks.Left, MicPeakR = micPeaks.Right,
-                PcPeakL = _pcSender?.Capture.PeakL ?? 0, PcPeakR = _pcSender?.Capture.PeakR ?? 0
+                PcPeakL = _pcSender?.Capture.PeakL ?? 0, PcPeakR = _pcSender?.Capture.PeakR ?? 0,
+                PcMicPeakL = _pcMicSender?.Capture.PeakL ?? 0, PcMicPeakR = _pcMicSender?.Capture.PeakR ?? 0
             };
             if (writeMetrics)
                 _telemetry.Metrics(_snapshot);
@@ -426,16 +429,17 @@ public sealed partial class MimiWireClientSession
             return;
         }
         int streamId = ReadInt(json, "stream_id");
-        if (streamId == 2)
+        if (streamId is 2 or 4)
         {
+            bool pcMic = streamId == 4;
             if (op == "stream_stop")
-                StopPcAudioLocked(null);
-            else if (op == "config_propose" && _pcSender is { Config: not null } sender)
+                StopPcSenderLocked(pcMic, null);
+            else if (op == "config_propose" && PcSender(pcMic) is { Config: not null } sender)
             {
                 if (TryReadConfig(json, connection.Kind, out var requested))
                     ConfigurePcAudio(sender, requested);
                 else
-                    ReportConfigError(connection, 2);
+                    ReportConfigError(connection, streamId);
             }
             return;
         }

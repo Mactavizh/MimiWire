@@ -332,31 +332,6 @@ public sealed unsafe class WasapiRenderer : IDisposable
         finally { Release(device); }
     }
 
-    private static string EndpointId(IMMDevice device)
-    {
-        Check(device.GetId(out nint id));
-        try { return Marshal.PtrToStringUni(id)!; }
-        finally { Marshal.FreeCoTaskMem(id); }
-    }
-
-    private static string FriendlyName(IMMDevice device, string id)
-    {
-        Check(device.OpenPropertyStore(0, out nint properties));
-        var store = Wrap<IPropertyStore>(properties);
-        PropVariant value = default;
-        try
-        {
-            var key = new PropertyKey(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14);
-            Check(store.GetValue(in key, out value));
-            return value.Type == 31 ? Marshal.PtrToStringUni(value.String) ?? id : id;
-        }
-        finally
-        {
-            PropVariantClear(ref value);
-            Release(store);
-        }
-    }
-
     private static RenderEndpoint Describe(IMMDevice device, IAudioClient client, string? defaultId)
     {
         string id = EndpointId(device);

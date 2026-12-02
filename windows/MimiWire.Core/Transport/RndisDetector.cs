@@ -59,6 +59,44 @@ public static partial class RndisDetector
 
     internal static volatile bool AllowLoopbackForTesting;
 
+    internal static string? ResolveRndisAddress(string host)
+    {
+        IPAddress[] addresses;
+        if (IPAddress.TryParse(host, out IPAddress? parsed))
+            addresses = [parsed];
+        else
+        {
+            try { addresses = Dns.GetHostAddresses(host); }
+            catch { return null; }
+        }
+        var rndisIndices = new HashSet<uint>();
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.OperationalStatus != OperationalStatus.Up || !adapter.Supports(NetworkInterfaceComponent.IPv4))
+                continue;
+            var props = adapter.GetIPProperties();
+            var snapshot = new AdapterSnapshot(adapter.Name, adapter.Description, adapter.OperationalStatus,
+                adapter.NetworkInterfaceType, props.UnicastAddresses.Select(e => e.Address).ToArray(),
+                Array.Empty<IPAddress>(), null, false);
+            if (RndisLocalIp(snapshot) is not null)
+                rndisIndices.Add((uint)props.GetIPv4Properties().Index);
+        }
+        Span<byte> bytes = stackalloc byte[4];
+        foreach (var raw in addresses)
+        {
+            IPAddress ip = raw.IsIPv4MappedToIPv6 ? raw.MapToIPv4() : raw;
+            if (AllowLoopbackForTesting && IPAddress.IsLoopback(ip))
+                return ip.ToString();
+            if (ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip))
+                continue;
+            ip.TryWriteBytes(bytes, out _);
+            uint dest = BitConverter.ToUInt32(bytes);
+            if (BestRouteIndex(dest) is uint iface && rndisIndices.Contains(iface))
+                return ip.ToString();
+        }
+        return null;
+    }
+
     internal static bool IsRndisLocalAddress(IPAddress address)
     {
         IPAddress ip = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;

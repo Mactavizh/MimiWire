@@ -43,6 +43,9 @@ public sealed record SessionSnapshot
     public bool LocalMuted { get; init; }
     public float PcPeakL { get; init; }
     public float PcPeakR { get; init; }
+    public float PcMicPeakL { get; init; }
+    public float PcMicPeakR { get; init; }
+    public string? SelectedPcMicEndpointId { get; init; }
     public float MicPeakL { get; init; }
     public float MicPeakR { get; init; }
     public bool MicMuted { get; init; }
@@ -51,6 +54,7 @@ public sealed record SessionSnapshot
     public PeerCaptureAuthState PeerMicAuthState { get; init; } = PeerCaptureAuthState.NotGranted;
     public MwReceiverStats MicReceiverStats { get; init; }
     public AudioStreamConfig? PcAudioConfig { get; init; }
+    public AudioStreamConfig? PcMicConfig { get; init; }
     public AudioStreamConfig? PhoneMediaConfig { get; init; }
     public AudioStreamConfig? PhoneMicConfig { get; init; }
     public string ActivePresetId { get; init; } = "balanced";

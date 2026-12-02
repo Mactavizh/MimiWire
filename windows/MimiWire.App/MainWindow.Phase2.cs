@@ -145,6 +145,7 @@ public sealed partial class MainWindow
 
     private void UpdatePhase2(SessionSnapshot s)
     {
+        UpdatePhase5(s);
         PcLeft.Value = Math.Clamp(s.PcPeakL, 0, 1); PcRight.Value = Math.Clamp(s.PcPeakR, 0, 1);
         MicLeft.Value = Math.Clamp(s.MicPeakL, 0, 1); MicRight.Value = Math.Clamp(s.MicPeakR, 0, 1);
         bool pcOn = s.PcSystem is StreamFlowState.Starting or StreamFlowState.ActiveSilent or StreamFlowState.ActiveAudible;

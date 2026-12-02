@@ -35,6 +35,7 @@ class MimiWireTileUiTest {
             assertEquals(sharing, computeTileUi(connected.copy(flow = flow)))
             assertEquals(sharing, computeTileUi(connected.copy(stream2Flow = flow)))
             assertEquals(sharing, computeTileUi(connected.copy(micFlow = flow)))
+            assertEquals(sharing, computeTileUi(connected.copy(stream4Flow = flow)))
         }
     }
 

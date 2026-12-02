@@ -12,6 +12,7 @@ const string usage = """
                  [--duration 30] [--auto-sas] [--identity <path>] [--endpoint <id|default>]
                  [--silent-sink] [--jsonl <path>]
                  [--qr-offer-file <path>] [--pc-audio] [--pc-tone]
+                 [--pc-mic] [--pc-mic-tone]
                  [--phone-mic] [--mic-endpoint <id>] [--preset <id>] [--switch-preset <id>]
 
     Without --serial, ADB selects a connected device. Without --host, LAN and RNDIS
@@ -22,6 +23,8 @@ const string usage = """
     --identity uses a custom identity store path instead of the default user store.
     --qr-offer-file writes a QR v2 offer for LAN or RNDIS and waits for confirmation that the phone is armed.
     --pc-tone enables Stream 2 with a 440 Hz stereo test tone.
+    --pc-mic sends the default Windows microphone on Stream 4.
+    --pc-mic-tone sends a 440 Hz stereo test tone on Stream 4.
     --phone-mic requests Stream 3. Use an explicit --mic-endpoint or --silent-sink.
     Presets are ultra_low_latency, balanced, hi_fi, uncompressed_pcm, bt_stable and custom.
     --help prints this usage.
@@ -122,43 +125,18 @@ try
     if (!options.AutoSas)
         await ConfirmAsync(session, connecting, stop.Token);
     await connecting;
-    if (options.PcAudio)
-        await session.StartPcAudioAsync(options.PcTone, stop.Token);
-    if (options.PhoneMic)
-        await session.StartPhoneMicAsync(ct: stop.Token);
-
-    SessionSnapshot snapshot = session.GetSnapshot();
-    var elapsed = Stopwatch.StartNew();
-    TimeSpan midpoint = options.Duration / 2;
-    string? switchPreset = options.SwitchPreset;
-    while (!stop.IsCancellationRequested && elapsed.Elapsed < options.Duration)
+    SessionSnapshot snapshot;
+    try
     {
-        TimeSpan target = switchPreset is null ? options.Duration : midpoint;
-        TimeSpan until = target - elapsed.Elapsed;
-        if (switchPreset is null && until <= TimeSpan.FromMilliseconds(20))
-            break;
-        if (until > TimeSpan.Zero)
-        {
-            TimeSpan delay = until < TimeSpan.FromSeconds(1) ? until : TimeSpan.FromSeconds(1);
-            if (switchPreset is not null && delay < TimeSpan.FromMilliseconds(20))
-                delay = TimeSpan.FromMilliseconds(20);
-            await Task.Delay(delay, stop.Token);
-        }
-        snapshot = session.GetSnapshot();
-        if (snapshot.LinkState == LinkState.Disconnected)
-            break;
-        if (switchPreset is not null && elapsed.Elapsed >= midpoint)
-        {
-            await session.ApplyAudioSettingsAsync(session.GetAudioSettings() with { ActivePreset = switchPreset }, stop.Token);
-            switchPreset = null;
-            snapshot = session.GetSnapshot();
-        }
-        Console.WriteLine(FormattableString.Invariant(
-            $"rx={snapshot.ReceiverStats.RxPackets,6}  mic_rx={snapshot.MicReceiverStats.RxPackets,6}  rtt={snapshot.RttMs,7:F2} ms  buf={snapshot.ReceiverStats.ActualBufMs,6:F1} ms  xruns={snapshot.ReceiverStats.Underruns,4}  {snapshot.LinkState} / {snapshot.PeerCaptureState}  PC={snapshot.PcSystem}  Mic={snapshot.PhoneMic}  preset={snapshot.ActivePresetId}"));
+        snapshot = await RunStreamsAsync(session, options, stop.Token);
     }
-    snapshot = session.GetSnapshot();
-    if (options.PhoneMic) await session.StopPhoneMicAsync();
-    if (options.PcAudio) await session.StopPcAudioAsync();
+    finally
+    {
+        if (options.PhoneMic) await session.StopPhoneMicAsync();
+        await Task.WhenAll(
+            options.PcAudio ? session.StopPcAudioAsync() : Task.CompletedTask,
+            options.PcMic ? session.StopPcMicAsync() : Task.CompletedTask);
+    }
     await session.DisconnectAsync();
     var stats = snapshot.ReceiverStats;
     double plcPct = stats.RxPackets + stats.RxLostPackets == 0 ? 0 :
@@ -169,20 +147,67 @@ try
         actual_buf_ms = stats.ActualBufMs, peak_l_dbfs = Dbfs(snapshot.PeakL), peak_r_dbfs = Dbfs(snapshot.PeakR),
         peer_capture_state = snapshot.PeerCaptureState.ToString(), active_preset = snapshot.ActivePresetId,
         mic_rx_packets = snapshot.MicReceiverStats.RxPackets, phone_mic = snapshot.PhoneMic.ToString(),
-        pc_audio = snapshot.PcSystem.ToString()
+        pc_audio = snapshot.PcSystem.ToString(), pc_mic = snapshot.PcMic.ToString()
     }));
     if (snapshot.LinkState == LinkState.Disconnected)
         Console.Error.WriteLine(snapshot.StatusMessage);
-    bool mediaPassed = options.PcAudio || options.PhoneMic || stats.RxPackets > 0;
+    bool mediaPassed = options.PcAudio || options.PhoneMic || options.PcMic || stats.RxPackets > 0;
     bool pcPassed = !options.PcAudio || snapshot.PcSystem is StreamFlowState.ActiveAudible or StreamFlowState.ActiveSilent;
     bool micPassed = !options.PhoneMic || snapshot.MicReceiverStats.RxPackets > 0;
-    return mediaPassed && pcPassed && micPassed && snapshot.LinkState is LinkState.Connected or LinkState.Degraded ? 0 : 1;
+    bool pcMicPassed = !options.PcMic || (options.PcMicTone
+        ? snapshot.PcMic == StreamFlowState.ActiveAudible
+        : snapshot.PcMic is StreamFlowState.ActiveAudible or StreamFlowState.ActiveSilent);
+    return mediaPassed && pcPassed && micPassed && pcMicPassed &&
+        snapshot.LinkState is LinkState.Connected or LinkState.Degraded ? 0 : 1;
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 130; }
 catch (Exception e)
 {
     Console.Error.WriteLine(e.Message);
     return 1;
+}
+
+static async Task<SessionSnapshot> RunStreamsAsync(MimiWireClientSession session, Options options, CancellationToken ct)
+{
+    if (options.PcAudio)
+        await session.StartPcAudioAsync(options.PcTone, ct);
+    if (options.PcMic)
+        await session.StartPcMicAsync(options.PcMicTone, ct);
+    if (options.PhoneMic)
+        await session.StartPhoneMicAsync(ct: ct);
+
+    SessionSnapshot snapshot = session.GetSnapshot();
+    var elapsed = Stopwatch.StartNew();
+    TimeSpan midpoint = options.Duration / 2;
+    string? switchPreset = options.SwitchPreset;
+    while (elapsed.Elapsed < options.Duration)
+    {
+        ct.ThrowIfCancellationRequested();
+        TimeSpan target = switchPreset is null ? options.Duration : midpoint;
+        TimeSpan until = target - elapsed.Elapsed;
+        if (switchPreset is null && until <= TimeSpan.FromMilliseconds(20))
+            break;
+        if (until > TimeSpan.Zero)
+        {
+            TimeSpan delay = until < TimeSpan.FromSeconds(1) ? until : TimeSpan.FromSeconds(1);
+            if (switchPreset is not null && delay < TimeSpan.FromMilliseconds(20))
+                delay = TimeSpan.FromMilliseconds(20);
+            await Task.Delay(delay, ct);
+        }
+        snapshot = session.GetSnapshot();
+        if (snapshot.LinkState == LinkState.Disconnected)
+            break;
+        if (switchPreset is not null && elapsed.Elapsed >= midpoint)
+        {
+            await session.ApplyAudioSettingsAsync(session.GetAudioSettings() with { ActivePreset = switchPreset }, ct);
+            switchPreset = null;
+            snapshot = session.GetSnapshot();
+        }
+        Console.WriteLine(FormattableString.Invariant(
+            $"rx={snapshot.ReceiverStats.RxPackets,6}  mic_rx={snapshot.MicReceiverStats.RxPackets,6}  rtt={snapshot.RttMs,7:F2} ms  buf={snapshot.ReceiverStats.ActualBufMs,6:F1} ms  xruns={snapshot.ReceiverStats.Underruns,4}  {snapshot.LinkState} / {snapshot.PeerCaptureState}  PC={snapshot.PcSystem}  Mic={snapshot.PhoneMic}  PcMic={snapshot.PcMic}  preset={snapshot.ActivePresetId}"));
+    }
+    ct.ThrowIfCancellationRequested();
+    return session.GetSnapshot();
 }
 
 static double Dbfs(float peak) => peak > 0 ? Math.Max(-120, 20 * Math.Log10(peak)) : -120;
@@ -234,7 +259,7 @@ static async Task ConfirmAsync(MimiWireClientSession session, Task connecting, C
 
 internal sealed record Options(string Mode, string? Serial, string? BtAddress, string? Host, int? Port, TimeSpan Duration,
     bool AutoSas, string? Identity, string? Endpoint, bool SilentSink, string? Jsonl, string? QrOfferFile,
-    bool PcAudio, bool PcTone, bool PhoneMic, string? MicEndpoint, string? Preset, string? SwitchPreset)
+    bool PcAudio, bool PcTone, bool PcMic, bool PcMicTone, bool PhoneMic, string? MicEndpoint, string? Preset, string? SwitchPreset)
 {
     internal static Options Parse(string[] args)
     {
@@ -250,7 +275,8 @@ internal sealed record Options(string Mode, string? Serial, string? BtAddress, s
                     throw new ArgumentException($"Missing value for {name}.");
                 value = args[i];
             }
-            else if (name is not ("--auto-sas" or "--silent-sink" or "--pc-audio" or "--pc-tone" or "--phone-mic"))
+            else if (name is not ("--auto-sas" or "--silent-sink" or "--pc-audio" or "--pc-tone" or "--pc-mic" or
+                "--pc-mic-tone" or "--phone-mic"))
                 throw new ArgumentException($"Unrecognized argument {name}. See --help.");
             if (!values.TryAdd(name, value))
                 throw new ArgumentException($"Duplicate argument {name}.");
@@ -282,11 +308,12 @@ internal sealed record Options(string Mode, string? Serial, string? BtAddress, s
         string? preset = ReadPreset(values, "--preset");
         string? switchPreset = ReadPreset(values, "--switch-preset");
         bool tone = values.ContainsKey("--pc-tone");
+        bool pcMicTone = values.ContainsKey("--pc-mic-tone");
         return new Options(mode, values.GetValueOrDefault("--serial"), btAddress, values.GetValueOrDefault("--host"), port,
             TimeSpan.FromSeconds(seconds), autoSas, identity,
             values.GetValueOrDefault("--endpoint"),
             silent, values.GetValueOrDefault("--jsonl"), qr, tone || values.ContainsKey("--pc-audio"),
-            tone, phoneMic, micEndpoint, preset, switchPreset);
+            tone, pcMicTone || values.ContainsKey("--pc-mic"), pcMicTone, phoneMic, micEndpoint, preset, switchPreset);
     }
 
     private static string? ReadPreset(Dictionary<string, string?> values, string option)

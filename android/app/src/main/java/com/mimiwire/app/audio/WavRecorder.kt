@@ -1,0 +1,188 @@
+package com.mimiwire.app.audio
+
+import java.io.Closeable
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.LockSupport
+import kotlin.concurrent.thread
+import kotlin.math.roundToInt
+
+internal class WavRecorder(
+    private val file: File,
+    private val sampleRate: Int = 48_000,
+    private val channels: Int = 2,
+) : Closeable {
+    init {
+        require(channels in 1..Short.MAX_VALUE / Short.SIZE_BYTES)
+        require(sampleRate in 1..Int.MAX_VALUE / (channels * Short.SIZE_BYTES))
+    }
+
+    private val frameBytes = channels * Short.SIZE_BYTES
+    private val chunkSamples = BLOCK_FRAMES * channels
+    private val dataLimit = (MAX_FILE_BYTES - HEADER_BYTES) / frameBytes * frameBytes
+    // Preallocated single-producer/single-consumer queue. The cursors publish completed slots.
+    private val chunks = Array(64) { ByteArray(chunkSamples * Short.SIZE_BYTES) }
+    private val lengths = IntArray(chunks.size)
+    @Volatile private var readIndex = 0L
+    @Volatile private var writeIndex = 0L
+    @Volatile private var producerBusy = false
+    @Volatile var isRecording = true
+        private set
+    @Volatile var bytesWritten = 0L
+        private set
+    @Volatile var droppedChunks = 0L
+        private set
+    @Volatile var failure: Exception? = null
+        private set
+    val filePath: String = file.absolutePath
+    init { activePaths.add(filePath) }
+    private val writer = thread(name = "mw-wav-writer", isDaemon = true) { writeFile() }
+
+    /** Called only by the playback render thread. Copies samples before they are reused. */
+    fun offerPcmFloat(samples: FloatArray, sampleCount: Int) {
+        if (!isRecording) return
+        require(sampleCount in 0..samples.size && sampleCount % channels == 0)
+        producerBusy = true
+        try {
+            if (!isRecording) return
+            var offset = 0
+            while (offset < sampleCount) {
+                val next = writeIndex
+                if (next - readIndex == chunks.size.toLong()) {
+                    droppedChunks += (sampleCount - offset - 1) / chunkSamples + 1
+                    break
+                }
+                val slot = (next % chunks.size).toInt()
+                val bytes = chunks[slot]
+                val count = minOf(chunkSamples, sampleCount - offset)
+                for (i in 0 until count) {
+                    val sample = samples[offset + i]
+                    val pcm = if (sample.isNaN()) 0 else
+                        (sample.coerceIn(-1f, 1f) * 32768f).roundToInt().coerceIn(-32768, 32767)
+                    bytes[2 * i] = pcm.toByte()
+                    bytes[2 * i + 1] = (pcm shr 8).toByte()
+                }
+                lengths[slot] = count * Short.SIZE_BYTES
+                writeIndex = next + 1
+                offset += count
+            }
+        } finally {
+            producerBusy = false
+            LockSupport.unpark(writer)
+        }
+    }
+
+    fun stop() {
+        isRecording = false
+        LockSupport.unpark(writer)
+    }
+
+    override fun close() {
+        stop()
+        joinWorkers(writer)
+    }
+
+    private fun writeFile() {
+        try {
+            file.parentFile?.mkdirs()
+            check(file.createNewFile()) { "WAV file already exists: $filePath" }
+            RandomAccessFile(file, "rw").use { output ->
+                output.write(header())
+                try {
+                    drain(output)
+                } finally {
+                    output.setLength(HEADER_BYTES + bytesWritten)
+                    output.seek(4)
+                    output.writeInt(Integer.reverseBytes((36 + bytesWritten).toInt()))
+                    output.seek(40)
+                    output.writeInt(Integer.reverseBytes(bytesWritten.toInt()))
+                    output.fd.sync()
+                }
+            }
+        } catch (error: Exception) {
+            failure = error
+        } finally {
+            isRecording = false
+            activePaths.remove(filePath)
+        }
+    }
+
+    private fun drain(output: RandomAccessFile) {
+        while (true) {
+            val next = readIndex
+            if (next != writeIndex) {
+                val slot = (next % chunks.size).toInt()
+                val count = minOf(lengths[slot].toLong(), dataLimit - bytesWritten).toInt()
+                if (count > 0) {
+                    output.write(chunks[slot], 0, count)
+                    bytesWritten += count
+                }
+                if (bytesWritten == dataLimit) isRecording = false
+                readIndex = next + 1
+            } else if (!isRecording && !producerBusy && next == writeIndex) {
+                return
+            } else {
+                LockSupport.park()
+            }
+        }
+    }
+
+    private fun header(): ByteArray = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        .put("RIFF".toByteArray()).putInt(36)
+        .put("WAVEfmt ".toByteArray()).putInt(16).putShort(1).putShort(channels.toShort())
+        .putInt(sampleRate).putInt(sampleRate * frameBytes).putShort(frameBytes.toShort()).putShort(16)
+        .put("data".toByteArray()).putInt(0).array()
+
+    companion object {
+        private const val HEADER_BYTES = 44
+        private const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
+        private val activePaths = ConcurrentHashMap.newKeySet<String>()
+
+        /** Finalizes any nonempty pc-mic-*.wav left with zeroed data length after an abrupt process kill. */
+        fun recoverInterruptedRecordings(directory: File, excludePath: String? = null): Int {
+            val files = directory.listFiles { f ->
+                f.isFile && f.name.startsWith("pc-mic-") && f.name.endsWith(".wav") &&
+                    f.absolutePath != excludePath && f.absolutePath !in activePaths
+            } ?: return 0
+            var recovered = 0
+            for (file in files) {
+                if (file.absolutePath in activePaths) continue
+                val totalLen = file.length()
+                if (totalLen <= HEADER_BYTES) continue
+                runCatching {
+                    RandomAccessFile(file, "rw").use { raf ->
+                        val hdr = ByteArray(HEADER_BYTES)
+                        if (raf.read(hdr) != HEADER_BYTES) return@use
+                        val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                        val riff = String(hdr, 0, 4, Charsets.US_ASCII)
+                        val waveFmt = String(hdr, 8, 8, Charsets.US_ASCII)
+                        val audioFormat = bb.getShort(20).toInt() and 0xffff
+                        val channels = bb.getShort(22).toInt() and 0xffff
+                        val bitsPerSample = bb.getShort(34).toInt() and 0xffff
+                        val dataTag = String(hdr, 36, 4, Charsets.US_ASCII)
+                        val dataSize = bb.getInt(40)
+                        if (riff != "RIFF" || waveFmt != "WAVEfmt " || audioFormat != 1 ||
+                            channels !in 1..8 || bitsPerSample != 16 || dataTag != "data" || dataSize != 0) {
+                            return@use
+                        }
+                        val frameBytes = channels * Short.SIZE_BYTES
+                        val maxData = (MAX_FILE_BYTES - HEADER_BYTES) / frameBytes * frameBytes
+                        val validData = minOf(((totalLen - HEADER_BYTES) / frameBytes) * frameBytes, maxData)
+                        if (validData <= 0L) return@use
+                        raf.setLength(HEADER_BYTES + validData)
+                        raf.seek(4)
+                        raf.writeInt(Integer.reverseBytes((36 + validData).toInt()))
+                        raf.seek(40)
+                        raf.writeInt(Integer.reverseBytes(validData.toInt()))
+                        raf.fd.sync()
+                        recovered++
+                    }
+                }
+            }
+            return recovered
+        }
+    }
+}

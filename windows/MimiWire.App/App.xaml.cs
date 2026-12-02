@@ -14,6 +14,7 @@ public partial class App : Application
     internal bool MinimizeToTray { get; set; } = !Smoke;
     internal string? SelectedEndpointId { get; set; }
     internal string? SelectedMicEndpointId { get; set; }
+    internal string? SelectedPcMicEndpointId { get; set; }
     internal int SelectedTransportIndex { get; set; }
     internal string LanHost { get; set; } = "";
     internal string LanPort { get; set; } = "49160";
@@ -24,6 +25,7 @@ public partial class App : Application
     internal bool TrayAvailable => trayHost?.Available == true;
     internal bool TrayRegistered => trayHost?.Registered == true;
     internal static bool Smoke => Environment.GetCommandLineArgs().Contains("--smoke-exit");
+    internal static bool StartMinimized => Environment.GetCommandLineArgs().Contains("--minimized");
     internal static bool SmokeTrayDestroy => Environment.GetCommandLineArgs().Contains("--smoke-tray-destroy");
     internal static string AppDirectory { get { var d = new DirectoryInfo(AppContext.BaseDirectory); while (d != null && !File.Exists(Path.Combine(d.FullName, "MimiWire.App.csproj"))) d = d.Parent; return d?.FullName ?? AppContext.BaseDirectory; } }
     public App()
@@ -35,7 +37,8 @@ public partial class App : Application
     {
         bool smoke = Smoke || SmokeTrayDestroy;
         Session = new MimiWireClientSession(smoke ? Path.Combine(AppDirectory, "obj", "smoke-identity.json") : null, smoke ? Path.Combine(AppDirectory, "obj", "smoke.jsonl") : null);
-        trayHost = new TrayHostWindow(this); ShowMainWindow();
+        trayHost = new TrayHostWindow(this);
+        if (!StartMinimized || smoke || !TrayAvailable) ShowMainWindow();
         if (SmokeTrayDestroy) _ = RunTraySmokeAsync();
     }
     internal void ShowMainWindow()

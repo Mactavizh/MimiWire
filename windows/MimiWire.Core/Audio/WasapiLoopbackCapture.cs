@@ -18,11 +18,10 @@ internal sealed partial class LoopbackActivation : IActivateAudioInterfaceComple
     }
 }
 
-internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
+internal abstract unsafe partial class WasapiCapture(bool syntheticTone, ulong mediaDeadlineUs) : IDisposable
 {
-    private const uint LoopbackFlags = 0x00020000 | 0x80000000 | 0x08000000;
+    protected const uint ConvertFlags = 0x80000000 | 0x08000000;
     private const uint Silent = 2;
-    private readonly bool _syntheticTone;
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -40,22 +39,24 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
     internal float RmsL => Volatile.Read(ref _rmsL);
     internal float RmsR => Volatile.Read(ref _rmsR);
 
-    internal WasapiLoopbackCapture(bool syntheticTone)
+    protected CancellationToken StopToken => _stop.Token;
+    protected abstract IAudioClient Activate();
+
+    protected void StartCapture(string name, uint flags, bool eventDriven)
     {
-        _syntheticTone = syntheticTone;
         if (syntheticTone)
         {
             _started.TrySetResult();
             _finished.TrySetResult();
             return;
         }
-        var thread = new Thread(Run) { IsBackground = true, Name = "MimiWire WASAPI loopback" };
+        var thread = new Thread(() => Run(flags, eventDriven)) { IsBackground = true, Name = name };
         thread.SetApartmentState(ApartmentState.MTA);
         thread.Start();
     }
 
     // Runs on the encoder worker. WASAPI may supply no samples for arbitrarily long stretches.
-    internal bool TryReadFrame(Span<float> stereo, int frameMs, ulong nowUs, ulong mediaDeadlineUs, out ulong timestamp,
+    internal bool TryReadFrame(Span<float> stereo, int frameMs, ulong nowUs, out ulong timestamp,
         out ulong deadline, out bool isSilent)
     {
         timestamp = deadline = 0;
@@ -74,7 +75,7 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
         deadline = _nextFrameUs + mediaDeadlineUs;
         _nextFrameUs += periodUs;
 
-        if (_syntheticTone)
+        if (syntheticTone)
         {
             for (int i = 0; i < stereo.Length; i += 2)
             {
@@ -116,12 +117,12 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
         return true;
     }
 
-    private void Run()
+    private void Run(uint flags, bool eventDriven)
     {
         IAudioClient? client = null;
         IAudioCaptureClient? capture = null;
         nint mmcss = 0;
-        bool initialized = false, started = false;
+        bool initialized = false;
         Exception? failure = null;
         try
         {
@@ -129,33 +130,39 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
             initialized = true;
             client = Activate();
             var format = WaveFormat.StereoFloat;
-            Check(client.Initialize(0, LoopbackFlags, 0, 0, &format, 0));
+            Check(client.Initialize(0, flags, 0, 0, &format, 0));
             Guid iid = typeof(IAudioCaptureClient).GUID;
             Check(client.GetService(in iid, out nint service));
             capture = Wrap<IAudioCaptureClient>(service);
-            using SafeWaitHandle tick = CreateWaitableTimerEx(0, null, 2, 0x001F0003);
-            long due = -20_000;
-            if (tick.IsInvalid || !SetWaitableTimer(tick, in due, 2, 0, 0, false))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+            using var packetReady = eventDriven ? new AutoResetEvent(false) : null;
+            using var tick = eventDriven ? null : CreateCaptureTimer();
+            SafeWaitHandle wake = packetReady?.SafeWaitHandle ?? tick!;
+            if (eventDriven)
+                Check(client.SetEventHandle(wake.DangerousGetHandle()));
             nint* handles = stackalloc nint[2]
             {
-                _stop.Token.WaitHandle.SafeWaitHandle.DangerousGetHandle(), tick.DangerousGetHandle()
+                _stop.Token.WaitHandle.SafeWaitHandle.DangerousGetHandle(), wake.DangerousGetHandle()
             };
             mmcss = AvSetMmThreadCharacteristics("Pro Audio", out _);
             Check(client.Start());
-            started = true;
             _started.TrySetResult();
-            uint wait;
-            while ((wait = WaitForMultipleObjects(2, handles, 0, uint.MaxValue)) == 1)
-                Drain(capture);
-            if (wait != 0)
-                throw new IOException("WASAPI loopback wait failed.");
+            try
+            {
+                uint wait;
+                while ((wait = WaitForMultipleObjects(2, handles, 0, uint.MaxValue)) == 1)
+                    Drain(capture);
+                if (wait != 0)
+                    throw new IOException("WASAPI capture wait failed.");
+            }
+            finally
+            {
+                client.Stop();
+            }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
         catch (Exception ex) { failure = ex; }
         finally
         {
-            if (started) client!.Stop();
             if (mmcss != 0) AvRevertMmThreadCharacteristics(mmcss);
             Release(capture);
             Release(client);
@@ -194,7 +201,45 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
         }
     }
 
-    private IAudioClient Activate()
+    private static SafeWaitHandle CreateCaptureTimer()
+    {
+        SafeWaitHandle tick = CreateWaitableTimerEx(0, null, 2, 0x001F0003);
+        long due = -20_000;
+        if (!tick.IsInvalid && SetWaitableTimer(tick, in due, 2, 0, 0, false))
+            return tick;
+        int error = Marshal.GetLastPInvokeError();
+        tick.Dispose();
+        throw new System.ComponentModel.Win32Exception(error);
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    private static partial SafeWaitHandle CreateWaitableTimerEx(nint attributes, string? name, uint flags, uint access);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWaitableTimer(SafeWaitHandle timer, in long due, int period, nint callback,
+        nint argument, [MarshalAs(UnmanagedType.Bool)] bool resume);
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+            return;
+        _stop.Cancel();
+        _ = _finished.Task.ContinueWith(static (task, state) =>
+        {
+            _ = task.Exception;
+            ((CancellationTokenSource)state!).Dispose();
+        }, _stop, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+}
+
+internal sealed unsafe partial class WasapiLoopbackCapture : WasapiCapture
+{
+    internal WasapiLoopbackCapture(bool syntheticTone, ulong mediaDeadlineUs) : base(syntheticTone, mediaDeadlineUs) =>
+        StartCapture("MimiWire WASAPI loopback", 0x00020000 | ConvertFlags, eventDriven: false);
+
+    protected override IAudioClient Activate()
     {
         var handler = new LoopbackActivation();
         nint unknown = Wrappers.GetOrCreateComInterfaceForObject(handler, CreateComInterfaceFlags.None);
@@ -217,7 +262,7 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
                     out nint operation));
                 try
                 {
-                    handler.Completed.Task.WaitAsync(TimeSpan.FromSeconds(10), _stop.Token).GetAwaiter().GetResult();
+                    handler.Completed.Task.WaitAsync(TimeSpan.FromSeconds(10), StopToken).GetAwaiter().GetResult();
                     var completed = Wrap<IActivateAudioInterfaceAsyncOperation>(operation);
                     operation = 0;
                     try
@@ -242,24 +287,4 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
     private static partial int ActivateAudioInterfaceAsync(string path, in Guid iid, in PropVariant parameters,
         nint callback, out nint operation);
 
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", StringMarshalling = StringMarshalling.Utf16,
-        SetLastError = true)]
-    private static partial SafeWaitHandle CreateWaitableTimerEx(nint attributes, string? name, uint flags, uint access);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetWaitableTimer(SafeWaitHandle timer, in long due, int period, nint callback,
-        nint argument, [MarshalAs(UnmanagedType.Bool)] bool resume);
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _stopped, 1) != 0)
-            return;
-        _stop.Cancel();
-        _ = _finished.Task.ContinueWith(static (task, state) =>
-        {
-            _ = task.Exception;
-            ((CancellationTokenSource)state!).Dispose();
-        }, _stop, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-    }
 }

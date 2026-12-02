@@ -33,6 +33,7 @@ internal static partial class Program
             await CheckBluetoothStreamAsync();
             await CheckRootCaptureStateAsync();
             await CheckLoopbackAsync();
+            await CheckPcMicAndTransportSwitchAsync();
             Console.WriteLine("100% PASS");
             return 0;
         }

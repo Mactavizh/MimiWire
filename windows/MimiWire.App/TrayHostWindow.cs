@@ -39,7 +39,7 @@ internal sealed class TrayHostWindow : Window
             var item = new MenuFlyoutItem { Text = label }; item.Click += async (_, _) => { try { await app.Session.ApplyAudioSettingsAsync(app.Session.GetAudioSettings() with { ActivePreset = id }); } catch { } }; presets.Items.Add(item);
         }
         menu.Items.Add(presets);
-        var stop = new MenuFlyoutItem { Text = "停止全部音频" }; stop.Click += async (_, _) => { try { await app.Session.StopPhoneMediaAsync(); } catch { } try { await app.Session.StopPcAudioAsync(); } catch { } try { await app.Session.StopPhoneMicAsync(); } catch { } }; menu.Items.Add(stop);
+        var stop = new MenuFlyoutItem { Text = "停止全部音频" }; stop.Click += async (_, _) => { try { await app.Session.StopPhoneMediaAsync(); } catch { } try { await app.Session.StopPcAudioAsync(); } catch { } try { await app.Session.StopPhoneMicAsync(); } catch { } try { await app.Session.StopPcMicAsync(); } catch { } }; menu.Items.Add(stop);
         var exit = new MenuFlyoutItem { Text = "退出 MimiWire" }; exit.Click += async (_, _) => await app.ExitApplicationAsync(); menu.Items.Add(exit);
         tray.ContextFlyout = menu; root.Children.Add(tray); tray.ForceCreate(false);
     }

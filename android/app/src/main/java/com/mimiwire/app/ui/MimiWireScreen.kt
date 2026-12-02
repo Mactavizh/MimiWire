@@ -96,6 +96,9 @@ internal fun MimiWireScreen(
     onMic: (Boolean, String) -> Unit,
     onStream2Mute: (Boolean) -> Unit,
     onStream2Stop: () -> Unit,
+    onStream4Mute: (Boolean) -> Unit,
+    onStream4Stop: () -> Unit,
+    onStream4Record: (Boolean) -> Unit,
     onPreset: (Int, StreamAudioConfig) -> Unit,
     onForgetPeers: () -> Unit,
 ) {
@@ -182,6 +185,32 @@ internal fun MimiWireScreen(
                 val context = LocalContext.current
                 if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                     TextButton(onClick = { openAppDetails(context) }) { Text("打开系统设置授予麦克风权限") }
+                }
+            } }
+            Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("电脑麦克风 → 手机监听 / 内录", style = MaterialTheme.typography.titleMedium)
+                Text("实时监听与本地 WAV 内录（非 Root 安卓无法向微信等第三方 App 注入系统级虚拟麦）",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(when (state.stream4Flow) {
+                    StreamFlow.Off -> "未开启"
+                    StreamFlow.WaitingAuth, StreamFlow.Starting -> "等待电脑麦推流"
+                    StreamFlow.ActiveSilent -> "电脑麦静音中"
+                    StreamFlow.ActiveAudible -> "正在监听电脑麦克风"
+                    StreamFlow.ErrorRecoverable -> "监听异常"
+                })
+                LevelMeter(state.stream4Meter)
+                Setting("静音电脑麦监听", state.stream4Muted, onStream4Mute)
+                if (state.stream4Flow != StreamFlow.Off) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { onStream4Record(state.stream4RecordingPath == null) }) {
+                            Text(if (state.stream4RecordingPath != null) "停止 WAV 录制" else "录制为 WAV")
+                        }
+                        TextButton(onClick = onStream4Stop) { Text("停止监听") }
+                    }
+                    state.stream4RecordingPath?.let {
+                        Text("录制中：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    state.stream4Stats?.let { Text(String.format(Locale.ROOT, "缓冲水位 %.1f ms · 漂移 %.1f ppm · 欠载 %d · PLC 帧 %d", it.actualBufMs, it.driftPpm, it.underruns, it.plcFrames), style = MaterialTheme.typography.bodySmall) }
                 }
             } }
             Presets(state, onPreset)
@@ -386,6 +415,7 @@ private fun Presets(state: Dashboard, onPreset: (Int, StreamAudioConfig) -> Unit
                     if (state.flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(1, value)
                     if (state.stream2Flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(2, value)
                     if (state.micFlow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(3, value)
+                    if (state.stream4Flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(4, value)
                 }, label = { Text(label) })
             }
         }

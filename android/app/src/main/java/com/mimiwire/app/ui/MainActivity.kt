@@ -117,6 +117,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onStream2Mute = MimiWireRuntime::setStream2Muted,
                     onStream2Stop = { send(Commands.STREAM2_STOP) },
+                    onStream4Mute = MimiWireRuntime::setStream4Muted,
+                    onStream4Stop = { send(Commands.STREAM4_STOP) },
+                    onStream4Record = { enabled -> send(if (enabled) Commands.STREAM4_RECORD_START else Commands.STREAM4_RECORD_STOP) },
                     onPreset = { id, config -> send(Commands.CONFIG_PROPOSE, bundleOf(
                         "stream_id" to id, "codec" to config.codec, "mode" to config.opusApp,
                         "frame_ms" to config.frameMs, "bitrate_kbps" to config.bitrateKbps, "red_depth" to config.redDepth)) },

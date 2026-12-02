@@ -15,7 +15,8 @@ private val activeFlows = setOf(StreamFlow.ActiveSilent, StreamFlow.ActiveAudibl
 internal fun computeTileUi(state: Dashboard): TileUi {
     if (!state.listening) return TileUi(Tile.STATE_INACTIVE, "点击开启监听")
     if (state.link.state != "Connected") return TileUi(Tile.STATE_ACTIVE, "等待电脑连接")
-    val streaming = state.flow in activeFlows || state.stream2Flow in activeFlows || state.micFlow in activeFlows
+    val streaming = state.flow in activeFlows || state.stream2Flow in activeFlows ||
+        state.micFlow in activeFlows || state.stream4Flow in activeFlows
     return TileUi(Tile.STATE_ACTIVE, if (streaming) "音频共享中" else "已连接 · ${state.link.peer ?: "电脑"}")
 }
 

@@ -31,6 +31,7 @@ public sealed partial class MainWindow : Window
         selectedEndpointId = app.SelectedEndpointId; selectedMicId = app.SelectedMicEndpointId;
         Transport.SelectedIndex = app.SelectedTransportIndex; Host.Text = app.LanHost; Port.Text = app.LanPort;
         RndisHost.Text = app.RndisHost; RndisPort.Text = app.RndisPort; BtAddress.Text = app.BtAddress; MicProcessing.SelectedIndex = app.MicProcessingIndex;
+        AutoStart.IsOn = StartupManager.IsEnabled();
         MinimizeToTray.IsOn = app.MinimizeToTray; MinimizeToTray.IsEnabled = app.TrayAvailable;
         var snapshot = session.GetSnapshot(); Mute.IsOn = snapshot.LocalMuted; MicMute.IsOn = snapshot.MicMuted;
         AbiStatus.Text = "核心库 ABI：接收器已初始化";
@@ -41,7 +42,7 @@ public sealed partial class MainWindow : Window
     }
     private async void Root_Loaded(object sender, RoutedEventArgs e)
     {
-        await RefreshOutputs(); await RefreshMic();
+        await RefreshOutputs(); await RefreshMic(); await RefreshPcMic();
         if (App.Smoke)
         {
             await Task.Delay(1200);
@@ -76,7 +77,7 @@ public sealed partial class MainWindow : Window
     {
         var s = session.GetSnapshot(); UpdatePhase2(s); LeftMeter.Value = Math.Clamp(s.PeakL, 0, 1); RightMeter.Value = Math.Clamp(s.PeakR, 0, 1);
         if (++ticks % 15 != 0) return;
-        UpdateRevokeButton(s);
+        UpdateRevokeButton(s); UpdateCharts(s);
         StatusText.Text = $"连接：{s.LinkState}    配对：{s.PairingState}    {s.ConnectedDevice?.DeviceName ?? "未连接设备"}    {(s.TransportKind == TransportKind.UsbAdb ? "USB ADB" : s.TransportKind == TransportKind.LanUdp ? "LAN Wi-Fi" : s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : s.TransportKind == TransportKind.BtRfcomm ? "蓝牙 RFCOMM" : "—")}";
         ConnectionDetails.Text = $"RTT：{(s.RttMs is double r ? r.ToString("F1") : "—")} ms    缓冲水位：{s.ReceiverStats.ActualBufMs:F1} ms";
         AudioStatus.Text = DescribeAudio(s);

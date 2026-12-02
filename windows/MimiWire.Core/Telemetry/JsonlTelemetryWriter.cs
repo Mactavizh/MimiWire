@@ -34,6 +34,9 @@ internal sealed class JsonlTelemetryWriter : IDisposable
             WriteStreamMetrics(s, 2, s.PcAudioConfig?.ConfigEpoch ?? 0, new Native.MwReceiverStats { ResampleRatio = 1.0 }, s.PcPeakL, s.PcPeakR);
         if (IsActive(s.PhoneMic))
             WriteStreamMetrics(s, 3, s.PhoneMicConfig?.ConfigEpoch ?? 0, s.MicReceiverStats, s.MicPeakL, s.MicPeakR);
+        if (IsActive(s.PcMic))
+            WriteStreamMetrics(s, 4, s.PcMicConfig?.ConfigEpoch ?? 0, new Native.MwReceiverStats { ResampleRatio = 1.0 },
+                s.PcMicPeakL, s.PcMicPeakR);
     }
 
     private void WriteStreamMetrics(SessionSnapshot s, int streamId, byte cfgEpoch, Native.MwReceiverStats stats, float peakL, float peakR)
