@@ -197,6 +197,7 @@ internal class CaptureEngine(
         active.set(false)
         LockSupport.unpark(processor)
         LockSupport.unpark(producer)
+        runCatching { source.requestStop() }
         joinWorkers(producer, processor)
     }
 }

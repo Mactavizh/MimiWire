@@ -27,6 +27,11 @@ internal static partial class Program
             CheckRndisPresets();
             await CheckRndisPairingAndTelemetryAsync();
             await CheckRndisReconnectAsync();
+            CheckBluetoothAddresses();
+            CheckBluetoothPresets();
+            await CheckBluetoothPairingAndTelemetryAsync();
+            await CheckBluetoothStreamAsync();
+            await CheckRootCaptureStateAsync();
             await CheckLoopbackAsync();
             Console.WriteLine("100% PASS");
             return 0;

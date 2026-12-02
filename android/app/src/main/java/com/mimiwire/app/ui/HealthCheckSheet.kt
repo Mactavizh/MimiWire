@@ -21,6 +21,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.mimiwire.app.service.Commands
+import com.mimiwire.app.service.MimiWireService
 
 internal fun openAppDetails(context: Context) {
     runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
@@ -33,6 +35,10 @@ internal fun HealthCheckSheet(onDismiss: () -> Unit) {
     val owner = LocalLifecycleOwner.current
     var revision by remember { mutableIntStateOf(0) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { revision++ }
+    val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        revision++
+        if (allowed) MimiWireService.dispatch(context, Commands.REFRESH_BT)
+    }
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) revision++ }
         owner.lifecycle.addObserver(observer)
@@ -48,8 +54,12 @@ internal fun HealthCheckSheet(onDismiss: () -> Unit) {
             }
             HealthRow("麦克风权限", granted(Manifest.permission.RECORD_AUDIO)) { permission.launch(Manifest.permission.RECORD_AUDIO) }
             HealthRow("相机权限（扫码配对，可选）", granted(Manifest.permission.CAMERA)) { permission.launch(Manifest.permission.CAMERA) }
+            HealthRow("附近设备 / 蓝牙权限（蓝牙传输，可选）", Build.VERSION.SDK_INT < 31 || granted(Manifest.permission.BLUETOOTH_CONNECT)) {
+                if (Build.VERSION.SDK_INT >= 31) bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            }
             if (!granted(Manifest.permission.RECORD_AUDIO) || !granted(Manifest.permission.CAMERA) ||
-                (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS))) {
+                (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) ||
+                (Build.VERSION.SDK_INT >= 31 && !granted(Manifest.permission.BLUETOOTH_CONNECT))) {
                 TextButton(onClick = { openAppDetails(context) }) { Text("权限请求被拒绝？打开应用详情") }
             }
             HealthRow("电池优化“不限制”", battery) {

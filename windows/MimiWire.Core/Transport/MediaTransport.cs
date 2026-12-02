@@ -14,9 +14,8 @@ internal static class MonotonicClock
         (ulong)Stopwatch.Frequency);
 }
 
-internal abstract class MediaTransport(TcpClient tcp) : IAsyncDisposable
+internal abstract class MediaTransport(Stream stream, IDisposable owner, ulong mediaDeadlineUs = 30_000) : IAsyncDisposable
 {
-    private readonly TcpClient _tcp = tcp;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Channel<QueuedFrame> _control = MakeQueue(32);
     private readonly Channel<QueuedFrame> _media = MakeQueue(16);
@@ -33,7 +32,10 @@ internal abstract class MediaTransport(TcpClient tcp) : IAsyncDisposable
 
     private readonly record struct QueuedFrame(byte[] Wire, ulong DeadlineUs, TaskCompletionSource? Written);
 
-    internal NetworkStream Stream { get; } = tcp.GetStream();
+    protected MediaTransport(TcpClient tcp) : this(tcp.GetStream(), tcp, 30_000) { }
+
+    internal Stream Stream { get; } = stream;
+    internal ulong MediaDeadlineUs { get; } = mediaDeadlineUs;
     internal virtual FrameLink KeepaliveLink => FrameLink.Stream;
     protected virtual Socket? DatagramSocket => null;
     internal virtual void OpenDatagram(ushort port) { }
@@ -141,7 +143,7 @@ internal abstract class MediaTransport(TcpClient tcp) : IAsyncDisposable
             if (read == 0)
             {
                 reader.Complete();
-                throw new EndOfStreamException("Phone closed the TCP link.");
+                throw new EndOfStreamException("Phone closed the stream link.");
             }
             reader.Feed(buffer.AsSpan(0, read), dispatch);
             foreach (byte[] frame in frames)
@@ -158,7 +160,7 @@ internal abstract class MediaTransport(TcpClient tcp) : IAsyncDisposable
             try { WriteStream(ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { completed.TrySetCanceled(ct); }
             catch (Exception ex) { completed.TrySetException(ex); }
-        }) { IsBackground = true, Name = "MimiWire TCP writer" };
+        }) { IsBackground = true, Name = "MimiWire stream writer" };
         writer.Start();
         return completed.Task;
     }
@@ -184,7 +186,19 @@ internal abstract class MediaTransport(TcpClient tcp) : IAsyncDisposable
             long start = Stopwatch.GetTimestamp();
             try
             {
-                Stream.WriteAsync(buffer.AsMemory(0, frame.Wire.Length + 2), ct).AsTask().GetAwaiter().GetResult();
+                if (!control && Stream is BluetoothRfcommStream btStream)
+                {
+                    if (!btStream.TryWriteWithDeadline(buffer.AsSpan(0, frame.Wire.Length + 2), frame.DeadlineUs, ct))
+                    {
+                        RecordMediaDrop(MonotonicClock.NowUs);
+                        frame.Written?.TrySetCanceled();
+                        continue;
+                    }
+                }
+                else
+                {
+                    Stream.WriteAsync(buffer.AsMemory(0, frame.Wire.Length + 2), ct).AsTask().GetAwaiter().GetResult();
+                }
                 frame.Written?.TrySetResult();
             }
             catch
@@ -255,7 +269,7 @@ internal abstract class MediaTransport(TcpClient tcp) : IAsyncDisposable
         _datagramMedia.Writer.TryComplete();
         await _lifetime.CancelAsync().ConfigureAwait(false);
         DatagramSocket?.Dispose();
-        _tcp.Dispose();
+        owner.Dispose();
         if (_running is not null)
             await _running.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         CancelPending(_control);

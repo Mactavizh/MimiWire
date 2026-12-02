@@ -24,6 +24,9 @@ class MainActivity : ComponentActivity() {
 
     private var pending: CaptureRequest? = null
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) send(Commands.REFRESH_BT)
+    }
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (allowed) launchProjection() else cancelProjection()
     }
@@ -75,6 +78,24 @@ class MainActivity : ComponentActivity() {
                         else {
                             pending = null
                             send(Commands.CAPTURE_STOP)
+                        }
+                    },
+                    onRootCapture = { enabled ->
+                        if (enabled) {
+                            send(Commands.ROOT_CAPTURE_START)
+                            askForNotifications()
+                        } else {
+                            pending = null
+                            send(Commands.CAPTURE_STOP)
+                        }
+                    },
+                    onRecheckRoot = { send(Commands.RECHECK_ROOT) },
+                    onBluetoothPermission = {
+                        if (Build.VERSION.SDK_INT >= 31 &&
+                            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                            bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        } else {
+                            send(Commands.REFRESH_BT)
                         }
                     },
                     onMute = { enabled ->

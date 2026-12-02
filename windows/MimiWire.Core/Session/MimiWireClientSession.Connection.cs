@@ -169,8 +169,6 @@ public sealed partial class MimiWireClientSession
                 setup.Token).ConfigureAwait(false);
             connection = new Connection(transport, handshake, target.Kind);
             transport.OpenDatagram(handshake.ServerUdpPort);
-            _receiver.Reset();
-            _micReceiver.Reset();
             Task io = transport.Run(connection.OnWireAsync);
             Task dsp = PumpAsync(connection, work.Token);
             background.Add(dsp);
@@ -179,7 +177,7 @@ public sealed partial class MimiWireClientSession
             connection.SendJson(new
             {
                 v = 1, op = "hello", device_id = deviceId, device_name = Environment.MachineName, platform = "win11",
-                app_ver = "1.0.0", capabilities = new[] { "opus", "pcm16", "red" }
+                app_ver = "1.0.0", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
             });
             await AwaitPhaseAsync(connection.Hello.Task, io, dsp, setup.Token).ConfigureAwait(false);
             if (udp)
@@ -190,6 +188,12 @@ public sealed partial class MimiWireClientSession
                 setup.Token.ThrowIfCancellationRequested();
                 if (qr is not null && !IsQrCurrent(qr.Offer))
                     throw new PairingException("The PC QR offer expired or was replaced.");
+                var receiverConfig = AudioPresets.Receiver(_audioSettings, target.Kind);
+                if (_receiver.UpdateConfig(receiverConfig) != MwStatus.Ok ||
+                    _micReceiver.UpdateConfig(receiverConfig) != MwStatus.Ok)
+                    throw new InvalidOperationException("The audio receiver rejected this profile.");
+                _receiver.Reset();
+                _micReceiver.Reset();
                 _identity.Pin(target.Locator, connection.Fingerprint);
                 if (qr is not null)
                     ClearQrOffer();
@@ -412,7 +416,7 @@ public sealed partial class MimiWireClientSession
             if (op != "hello" || string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name) ||
                 ReadString(json, "platform") != "android" || ReadString(json, "app_ver") is null ||
                 !json.TryGetProperty("capabilities", out var caps) || caps.ValueKind != JsonValueKind.Array)
-                throw new PairingException("The first encrypted TCP control message must be a valid phone hello.");
+                throw new PairingException("The first encrypted stream control message must be a valid phone hello.");
             connection.Hello.TrySetResult(new ConnectedDevice(id, name, connection.Fingerprint));
             return;
         }
@@ -524,7 +528,8 @@ public sealed partial class MimiWireClientSession
             case "active":
             case "capturing_silent":
                 Publish(s => mic ? s with { PeerMicAuthState = PeerCaptureAuthState.Granted } :
-                    s with { PeerCaptureState = PeerCaptureAuthState.Authorized });
+                    s with { PeerCaptureState = detail == "root_submix" ?
+                        PeerCaptureAuthState.AuthorizedPersistent : PeerCaptureAuthState.Authorized });
                 break;
         }
     }
@@ -558,12 +563,13 @@ public sealed partial class MimiWireClientSession
         } : s with
         {
             PhoneMedia = StreamFlowState.Starting, PhoneMediaConfig = config, ConfigEpoch = config.ConfigEpoch,
-            PeerCaptureState = PeerCaptureAuthState.Authorized, StatusMessage = "Starting phone media"
+            PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent
+                ? s.PeerCaptureState : PeerCaptureAuthState.Authorized, StatusMessage = "Starting phone media"
         });
         incoming.PendingPresetProposal = null;
         try
         {
-            var desired = AudioPresets.Resolve(_audioSettings, connection.Kind);
+            var desired = AudioPresets.ResolveForTransport(_audioSettings, connection.Kind);
             if ((desired with { ConfigEpoch = config.ConfigEpoch }) != config)
             {
                 if (!connection.TrySendJson(desired.Control("config_propose", mic ? 3 : 1)))
@@ -580,7 +586,8 @@ public sealed partial class MimiWireClientSession
             return;
         var incoming = streamId == 3 ? connection.Mic : connection.Media;
         if (incoming.Receiving && incoming.Config is { } config &&
-            inbound.Frame.Header.CfgEpoch == config.ConfigEpoch && inbound.Frame.Type == config.FrameType)
+            inbound.Frame.Header.CfgEpoch == config.ConfigEpoch && inbound.Frame.Type == config.FrameType &&
+            (config.RedDepth > 0 || (inbound.Frame.Header.Flags & 0x01) == 0))
             (streamId == 3 ? _micReceiver : _receiver).Push(inbound.Frame.Header, inbound.Frame.Payload, inbound.ArrivalUs);
     }
 

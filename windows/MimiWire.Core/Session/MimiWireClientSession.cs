@@ -109,6 +109,9 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     public Task<IReadOnlyList<AdbDeviceInfo>> ListAdbDevicesAsync(CancellationToken ct) =>
         AdbForwardTransport.ListDevicesAsync(ct);
 
+    public Task<IReadOnlyList<BluetoothDeviceInfo>> ListBluetoothDevicesAsync(CancellationToken ct = default) =>
+        BluetoothRfcommTransport.ListPairedDevicesAsync(ct);
+
     public Task<IReadOnlyList<RndisAdapterInfo>> DetectRndisAsync(CancellationToken ct = default) =>
         RndisDetector.DetectAsync(ct);
 
@@ -125,13 +128,24 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             async token => await AdbForwardTransport.ConnectAsync(serial, token).ConfigureAwait(false)), autoAcceptSas, null, ct);
     }
 
+    public Task ConnectBluetoothAsync(string address, bool autoAcceptSas, CancellationToken ct) =>
+        ConnectAsync(new Target(FormatLocator(TransportKind.BtRfcomm, address, 0), TransportKind.BtRfcomm,
+            async token => await BluetoothRfcommTransport.ConnectAsync(address, token).ConfigureAwait(false)),
+            autoAcceptSas, null, ct);
+
     private static string FormatLocator(TransportKind kind, string address, int port) => kind switch
     {
         TransportKind.UsbAdb => $"adb:{address}",
+        TransportKind.BtRfcomm => $"bt:{NormalizeBtAddress(address)}",
         TransportKind.LanUdp => $"lan:{address.ToLowerInvariant()}:{port}",
         TransportKind.UsbRndis => $"rndis:{address.ToLowerInvariant()}:{port}",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
+
+    private static string NormalizeBtAddress(string address) =>
+        BluetoothRfcommTransport.TryParseAddress(address, out ulong parsed)
+            ? BluetoothRfcommTransport.FormatAddress(parsed).ToLowerInvariant()
+            : throw new ArgumentException("Invalid Bluetooth MAC address.", nameof(address));
 
     private static Target SplitUdpTarget(TransportKind kind, string host, int port)
     {
@@ -145,7 +159,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
 
     public bool HasSavedPairing(TransportKind kind, string address, int port = 49160)
     {
-        if (string.IsNullOrWhiteSpace(address) || port is < 1 or > 65535)
+        if (string.IsNullOrWhiteSpace(address) || kind != TransportKind.BtRfcomm && port is < 1 or > 65535)
             return false;
         lock (_sync)
         {
@@ -258,8 +272,11 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     public async Task RevokePairingAsync(TransportKind kind, string address, int port = 49160)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(address);
-        ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
+        if (kind != TransportKind.BtRfcomm)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
+        }
         string targetLocator = FormatLocator(kind, address.Trim(), port);
         bool matchesActive;
         lock (_sync) matchesActive = string.Equals(_locator, targetLocator, StringComparison.OrdinalIgnoreCase);
@@ -311,6 +328,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                     Publish(s => s with { LinkState = LinkState.Reconnecting,
                         PhoneMedia = s.PeerCaptureState == PeerCaptureAuthState.RevokedBySystem ?
                             StreamFlowState.WaitingAuth : StreamFlowState.Off,
+                        PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent ?
+                            PeerCaptureAuthState.NotRequested : s.PeerCaptureState,
                         StatusMessage = $"连接中断，正在重连 ({retries + 1}/{delays.Length})：{ex.Message}" });
                     await Task.Delay(delays[retries++], ct).ConfigureAwait(false);
                 }
@@ -326,6 +345,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             {
                 LinkState = LinkState.Disconnected, PhoneMedia = StreamFlowState.Off, SasCode = null,
                 PhoneMic = StreamFlowState.Off,
+                PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent ?
+                    PeerCaptureAuthState.NotRequested : s.PeerCaptureState,
                 PairingState = s.PairingState == PairingState.PairingPending ? PairingState.Unpaired : s.PairingState,
                 ConnectedDevice = null, StatusMessage = failure?.Message ?? "Disconnected"
             });

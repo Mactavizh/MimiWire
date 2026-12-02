@@ -34,7 +34,7 @@ internal sealed class TrayHostWindow : Window
         var show = new MenuFlyoutItem { Text = "显示主窗口" }; show.Click += (_, _) => app.ShowMainWindow(); menu.Items.Add(show);
         var mute = new MenuFlyoutItem { Text = "静音切换（手机媒体）" }; mute.Click += (_, _) => app.Session.SetLocalMuted(!app.Session.GetSnapshot().LocalMuted); menu.Items.Add(mute);
         var presets = new MenuFlyoutSubItem { Text = "快速切换预设" };
-        foreach (var (id, label) in new[] { ("ultra_low_latency", "超低延迟"), ("balanced", "均衡推荐"), ("hi_fi", "高保真音乐"), ("uncompressed_pcm", "未压缩 PCM") })
+        foreach (var (id, label) in new[] { ("ultra_low_latency", "超低延迟"), ("balanced", "均衡推荐"), ("hi_fi", "高保真音乐"), ("uncompressed_pcm", "未压缩 PCM"), ("bt_stable", "蓝牙抗卡顿") })
         {
             var item = new MenuFlyoutItem { Text = label }; item.Click += async (_, _) => { try { await app.Session.ApplyAudioSettingsAsync(app.Session.GetAudioSettings() with { ActivePreset = id }); } catch { } }; presets.Items.Add(item);
         }

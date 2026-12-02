@@ -55,7 +55,7 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
     }
 
     // Runs on the encoder worker. WASAPI may supply no samples for arbitrarily long stretches.
-    internal bool TryReadFrame(Span<float> stereo, int frameMs, ulong nowUs, out ulong timestamp,
+    internal bool TryReadFrame(Span<float> stereo, int frameMs, ulong nowUs, ulong mediaDeadlineUs, out ulong timestamp,
         out ulong deadline, out bool isSilent)
     {
         timestamp = deadline = 0;
@@ -68,10 +68,10 @@ internal sealed unsafe partial class WasapiLoopbackCapture : IDisposable
         }
         if (nowUs < _nextFrameUs)
             return false;
-        if (nowUs - _nextFrameUs > 30_000)
+        if (nowUs - _nextFrameUs > mediaDeadlineUs)
             _nextFrameUs += (nowUs - _nextFrameUs) / periodUs * periodUs;
         timestamp = (_nextFrameUs - _startUs) * 48 / 1000;
-        deadline = _nextFrameUs + 30_000;
+        deadline = _nextFrameUs + mediaDeadlineUs;
         _nextFrameUs += periodUs;
 
         if (_syntheticTone)

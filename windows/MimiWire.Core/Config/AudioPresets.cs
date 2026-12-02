@@ -69,12 +69,17 @@ public static class AudioPresets
                 5, 5, null, null, 0, "adaptive", 30, 80, null,
                 Array.AsReadOnly(new[] { "usb_adb", "usb_rndis", "lan_udp" })),
             ["bt_stable"] = new("蓝牙抗卡顿", "opus", "audio",
-                null, null, 20, 112, 0, "adaptive", 100, 240, false)
+                null, null, 20, 112, 0, "adaptive", 140, 240, false)
         });
 
     public static AudioStreamConfig Resolve(AudioSettings settings, TransportKind transport)
     {
         Validate(settings);
+        return ResolveValidated(settings, transport);
+    }
+
+    private static AudioStreamConfig ResolveValidated(AudioSettings settings, TransportKind transport)
+    {
         var profile = settings.Custom;
         if (settings.ActivePreset != "custom")
         {
@@ -99,6 +104,17 @@ public static class AudioPresets
         return config;
     }
 
+    internal static AudioStreamConfig ResolveForTransport(AudioSettings settings, TransportKind transport)
+    {
+        Validate(settings);
+        return ResolveValidated(transport == TransportKind.BtRfcomm && IsPcmProfile(settings)
+            ? settings with { ActivePreset = "bt_stable" }
+            : settings, transport);
+    }
+
+    private static bool IsPcmProfile(AudioSettings settings) => settings.ActivePreset == "uncompressed_pcm" ||
+        settings.ActivePreset == "custom" && settings.Custom.Codec == "pcm16";
+
     internal static void Validate(AudioSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
@@ -114,14 +130,30 @@ public static class AudioPresets
             throw new ArgumentException("Invalid custom audio profile.", nameof(settings));
     }
 
-    internal static MwReceiverConfig Receiver(AudioSettings settings)
+    internal static MwReceiverConfig Receiver(AudioSettings settings, TransportKind? transport = null)
     {
         var custom = settings.Custom;
         AudioPreset? preset = All.GetValueOrDefault(settings.ActivePreset);
+        bool isCustom = preset is null;
+        bool bluetooth = transport == TransportKind.BtRfcomm;
+        if (bluetooth && IsPcmProfile(settings))
+            preset = All["bt_stable"];
+
         int target = preset?.TargetBufMs ?? custom.TargetBufMs;
+        int max = preset?.MaxBufMs ?? custom.MaxBufMs;
         bool adaptive = (preset?.BufferMode ?? custom.BufferMode) == "adaptive";
-        return new((ushort)target, (ushort)(adaptive ? Math.Min(target, 20) : target),
-            (ushort)(preset?.MaxBufMs ?? custom.MaxBufMs), (byte)(adaptive ? 1 : 0),
-            preset is null ? custom.GainDb : 0, (byte)(preset is null && !custom.LimiterEnabled ? 0 : 1));
+        if (bluetooth)
+        {
+            if (target < 100)
+            {
+                target = All["bt_stable"].TargetBufMs;
+                adaptive = true;
+            }
+            target = Math.Max(target, 120);
+            max = Math.Max(Math.Max(max, 240), target);
+        }
+        int min = adaptive ? (bluetooth ? Math.Min(target, 120) : Math.Min(target, 20)) : target;
+        return new((ushort)target, (ushort)min, (ushort)max, (byte)(adaptive ? 1 : 0),
+            isCustom ? custom.GainDb : 0, (byte)(isCustom && !custom.LimiterEnabled ? 0 : 1));
     }
 }

@@ -12,7 +12,10 @@ internal object Commands {
     const val START_SERVER = "start_server"
     const val STOP_SERVER = "stop_server"
     const val CAPTURE_START = "capture_start"
+    const val ROOT_CAPTURE_START = "root_capture_start"
+    const val RECHECK_ROOT = "recheck_root"
     const val CAPTURE_STOP = "capture_stop"
+    const val REFRESH_BT = "refresh_bt"
     const val TONE_START = "tone_start"
     const val TONE_STOP = "tone_stop"
     const val AUTO_SAS = "auto_sas"
@@ -40,7 +43,7 @@ internal object Commands {
     const val RESULT = "projection_result"
     const val GRANT = "projection_grant"
     const val DEBUG_TOKEN = "debug_token"
-    val adb = setOf(START_SERVER, STOP_SERVER, CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP,
+    val adb = setOf(START_SERVER, STOP_SERVER, CAPTURE_START, ROOT_CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP,
         AUTO_SAS, ARM_QR, MIC_START, MIC_STOP, STREAM2_STOP)
 }
 

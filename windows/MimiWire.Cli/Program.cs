@@ -7,7 +7,8 @@ using MimiWire.Core.Config;
 using MimiWire.Core.Session;
 
 const string usage = """
-    MimiWire.Cli --mode adb|lan|rndis [--serial <id>] [--host <ip>] [--port 49160]
+    MimiWire.Cli --mode adb|lan|rndis|bt [--serial <id>] [--host <ip>] [--port 49160]
+                 [--bt-addr <MAC>]
                  [--duration 30] [--auto-sas] [--identity <path>] [--endpoint <id|default>]
                  [--silent-sink] [--jsonl <path>]
                  [--qr-offer-file <path>] [--pc-audio] [--pc-tone]
@@ -15,6 +16,7 @@ const string usage = """
 
     Without --serial, ADB selects a connected device. Without --host, LAN and RNDIS
     select the sole discovered phone or USB tethering gateway.
+    Without --bt-addr, Bluetooth selects the sole paired XT2125-4 or the only paired device.
     --silent-sink consumes decoded audio without opening a Windows output endpoint.
     --auto-sas automatically accepts the Windows side of SAS pairing using an isolated test identity.
     --identity uses a custom identity store path instead of the default user store.
@@ -52,6 +54,11 @@ try
     {
         string serial = options.Serial ?? await ChooseAdbAsync(session, stop.Token);
         connecting = session.ConnectAdbAsync(serial, options.AutoSas, stop.Token);
+    }
+    else if (options.Mode == "bt")
+    {
+        string address = options.BtAddress ?? await ChooseBluetoothAsync(session, stop.Token);
+        connecting = session.ConnectBluetoothAsync(address, options.AutoSas, stop.Token);
     }
     else
     {
@@ -194,6 +201,21 @@ static async Task<string> ChooseAdbAsync(MimiWireClientSession session, Cancella
     };
 }
 
+static async Task<string> ChooseBluetoothAsync(MimiWireClientSession session, CancellationToken ct)
+{
+    var devices = (await session.ListBluetoothDevicesAsync(ct)).Where(device => device.Authenticated)
+        .DistinctBy(device => device.Address).ToArray();
+    var moto = devices.Where(device => string.Equals(device.Name, "XT2125-4", StringComparison.OrdinalIgnoreCase)).ToArray();
+    if (moto.Length == 1)
+        return moto[0].Address;
+    return devices.Length switch
+    {
+        1 => devices[0].Address,
+        0 => throw new InvalidOperationException("No paired Bluetooth device was found. Supply --bt-addr to choose a device."),
+        _ => throw new InvalidOperationException("Multiple Bluetooth devices are paired. Supply --bt-addr.")
+    };
+}
+
 static async Task ConfirmAsync(MimiWireClientSession session, Task connecting, CancellationToken ct)
 {
     while (!connecting.IsCompleted)
@@ -210,7 +232,7 @@ static async Task ConfirmAsync(MimiWireClientSession session, Task connecting, C
     }
 }
 
-internal sealed record Options(string Mode, string? Serial, string? Host, int? Port, TimeSpan Duration,
+internal sealed record Options(string Mode, string? Serial, string? BtAddress, string? Host, int? Port, TimeSpan Duration,
     bool AutoSas, string? Identity, string? Endpoint, bool SilentSink, string? Jsonl, string? QrOfferFile,
     bool PcAudio, bool PcTone, bool PhoneMic, string? MicEndpoint, string? Preset, string? SwitchPreset)
 {
@@ -222,7 +244,7 @@ internal sealed record Options(string Mode, string? Serial, string? Host, int? P
             string name = args[i];
             string? value = null;
             if (name is "--mode" or "--serial" or "--host" or "--port" or "--duration" or "--identity" or "--endpoint" or "--jsonl"
-                or "--qr-offer-file" or "--mic-endpoint" or "--preset" or "--switch-preset")
+                or "--qr-offer-file" or "--mic-endpoint" or "--preset" or "--switch-preset" or "--bt-addr")
             {
                 if (++i == args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--"))
                     throw new ArgumentException($"Missing value for {name}.");
@@ -235,19 +257,22 @@ internal sealed record Options(string Mode, string? Serial, string? Host, int? P
         }
 
         string? mode = values.GetValueOrDefault("--mode");
-        if (mode is not ("adb" or "lan" or "rndis"))
-            throw new ArgumentException("Supply --mode adb, --mode lan or --mode rndis. See --help.");
+        if (mode is not ("adb" or "lan" or "rndis" or "bt"))
+            throw new ArgumentException("Supply --mode adb, --mode lan, --mode rndis or --mode bt. See --help.");
         int? port = values.TryGetValue("--port", out string? p) ? ReadPositive("--port", p, 65535) : null;
         int seconds = values.TryGetValue("--duration", out string? d) ? ReadPositive("--duration", d, int.MaxValue) : 30;
-        if ((mode == "adb" && (port is not null || values.ContainsKey("--host"))) ||
+        if ((mode is "adb" or "bt" && (port is not null || values.ContainsKey("--host"))) ||
             (mode != "adb" && values.ContainsKey("--serial")))
             throw new ArgumentException("--serial applies to ADB. --host and --port apply to LAN and RNDIS.");
+        string? btAddress = values.GetValueOrDefault("--bt-addr");
+        if (btAddress is not null && mode != "bt")
+            throw new ArgumentException("--bt-addr requires --mode bt.");
         string? identity = values.GetValueOrDefault("--identity");
         bool autoSas = values.ContainsKey("--auto-sas");
         if (autoSas && identity is not null)
             throw new ArgumentException("--auto-sas always uses an in-memory ephemeral identity and cannot be combined with --identity.");
         string? qr = values.GetValueOrDefault("--qr-offer-file");
-        if (qr is not null && mode == "adb")
+        if (qr is not null && mode is ("adb" or "bt"))
             throw new ArgumentException("--qr-offer-file requires --mode lan or --mode rndis.");
         bool phoneMic = values.ContainsKey("--phone-mic");
         bool silent = values.ContainsKey("--silent-sink");
@@ -257,7 +282,7 @@ internal sealed record Options(string Mode, string? Serial, string? Host, int? P
         string? preset = ReadPreset(values, "--preset");
         string? switchPreset = ReadPreset(values, "--switch-preset");
         bool tone = values.ContainsKey("--pc-tone");
-        return new Options(mode, values.GetValueOrDefault("--serial"), values.GetValueOrDefault("--host"), port,
+        return new Options(mode, values.GetValueOrDefault("--serial"), btAddress, values.GetValueOrDefault("--host"), port,
             TimeSpan.FromSeconds(seconds), autoSas, identity,
             values.GetValueOrDefault("--endpoint"),
             silent, values.GetValueOrDefault("--jsonl"), qr, tone || values.ContainsKey("--pc-audio"),

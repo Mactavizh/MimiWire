@@ -23,10 +23,12 @@ internal data class StreamAudioConfig(
             frameMs in setOf(5, 10, 20) &&
             (if (codec == "pcm16") bitrateKbps > 0 else bitrateKbps in 32..510) &&
             redDepth in 0..2 &&
-            (codec != "pcm16" || (redDepth == 0 && !bluetooth && (link != LinkFraming.UDP || frameMs == 5)))
+            (!bluetooth || (link == LinkFraming.STREAM && codec == "opus" && redDepth == 0)) &&
+            (codec != "pcm16" || (redDepth == 0 && (link != LinkFraming.UDP || frameMs == 5)))
 
     companion object {
         val DEFAULT = StreamAudioConfig()
+        val BLUETOOTH_DEFAULT = StreamAudioConfig(frameMs = 20, bitrateKbps = 112, redDepth = 0)
         fun forLink(link: LinkFraming) = if (link == LinkFraming.UDP) DEFAULT else DEFAULT.copy(redDepth = 0)
     }
 }

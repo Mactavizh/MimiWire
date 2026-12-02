@@ -24,7 +24,7 @@ internal class JsonlTelemetryWriter(directory: File) : AutoCloseable {
     }
 
     fun metrics(stats: LinkStats, meter: CaptureMeter, streamId: Int, receiver: ReceiverStats? = null) {
-        append(record("metrics").put("session_id", stats.sessionId).put("transport", stats.mode.telemetry)
+        append(record("metrics").put("session_id", stats.sessionId).put("transport", stats.telemetry)
             .put("stream_id", streamId).put("cfg_epoch", stats.epoch)
             .put("rtt_ms", if (stats.rttUs < 0) JSONObject.NULL else stats.rttUs / 1000.0)
             .put("jitter_ms", receiver?.jitterMs ?: 0.0).put("target_buf_ms", receiver?.targetBufMs ?: 0.0)

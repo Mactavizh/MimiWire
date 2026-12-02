@@ -19,6 +19,7 @@ public partial class App : Application
     internal string LanPort { get; set; } = "49160";
     internal string RndisHost { get; set; } = "";
     internal string RndisPort { get; set; } = "49160";
+    internal string BtAddress { get; set; } = "";
     internal int MicProcessingIndex { get; set; }
     internal bool TrayAvailable => trayHost?.Available == true;
     internal bool TrayRegistered => trayHost?.Registered == true;

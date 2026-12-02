@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
     private string? endpointError, selectedEndpointId, activeSasCode;
     private ContentDialog? activeSasDialog;
     private IReadOnlyList<AdbDeviceInfo> adb = [];
+    private IReadOnlyList<BluetoothDeviceInfo> btDevices = [];
     private IReadOnlyList<DiscoveredDevice> discovered = [];
     private IReadOnlyList<RenderEndpoint> endpoints = [];
     private string Logs => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "logs");
@@ -29,7 +30,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true; SetTitleBar(TitleBar);
         selectedEndpointId = app.SelectedEndpointId; selectedMicId = app.SelectedMicEndpointId;
         Transport.SelectedIndex = app.SelectedTransportIndex; Host.Text = app.LanHost; Port.Text = app.LanPort;
-        RndisHost.Text = app.RndisHost; RndisPort.Text = app.RndisPort; MicProcessing.SelectedIndex = app.MicProcessingIndex;
+        RndisHost.Text = app.RndisHost; RndisPort.Text = app.RndisPort; BtAddress.Text = app.BtAddress; MicProcessing.SelectedIndex = app.MicProcessingIndex;
         MinimizeToTray.IsOn = app.MinimizeToTray; MinimizeToTray.IsEnabled = app.TrayAvailable;
         var snapshot = session.GetSnapshot(); Mute.IsOn = snapshot.LocalMuted; MicMute.IsOn = snapshot.MicMuted;
         AbiStatus.Text = "核心库 ABI：接收器已初始化";
@@ -61,7 +62,7 @@ public sealed partial class MainWindow : Window
         closing = true; timer.Stop(); timer.Tick -= Timer_Tick; Root.Loaded -= Root_Loaded;
         app.SelectedEndpointId = selectedEndpointId; app.SelectedMicEndpointId = selectedMicId;
         app.SelectedTransportIndex = Transport.SelectedIndex; app.LanHost = Host.Text; app.LanPort = Port.Text;
-        app.RndisHost = RndisHost.Text; app.RndisPort = RndisPort.Text; app.MicProcessingIndex = MicProcessing.SelectedIndex;
+        app.RndisHost = RndisHost.Text; app.RndisPort = RndisPort.Text; app.BtAddress = BtAddress.Text; app.MicProcessingIndex = MicProcessing.SelectedIndex;
         app.MinimizeToTray = MinimizeToTray.IsOn;
         try { activeSasDialog?.Hide(); } catch (COMException) { } CancelQrDialog();
     }
@@ -76,7 +77,7 @@ public sealed partial class MainWindow : Window
         var s = session.GetSnapshot(); UpdatePhase2(s); LeftMeter.Value = Math.Clamp(s.PeakL, 0, 1); RightMeter.Value = Math.Clamp(s.PeakR, 0, 1);
         if (++ticks % 15 != 0) return;
         UpdateRevokeButton(s);
-        StatusText.Text = $"连接：{s.LinkState}    配对：{s.PairingState}    {s.ConnectedDevice?.DeviceName ?? "未连接设备"}    {(s.TransportKind == TransportKind.UsbAdb ? "USB ADB" : s.TransportKind == TransportKind.LanUdp ? "LAN Wi-Fi" : s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : "—")}";
+        StatusText.Text = $"连接：{s.LinkState}    配对：{s.PairingState}    {s.ConnectedDevice?.DeviceName ?? "未连接设备"}    {(s.TransportKind == TransportKind.UsbAdb ? "USB ADB" : s.TransportKind == TransportKind.LanUdp ? "LAN Wi-Fi" : s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : s.TransportKind == TransportKind.BtRfcomm ? "蓝牙 RFCOMM" : "—")}";
         ConnectionDetails.Text = $"RTT：{(s.RttMs is double r ? r.ToString("F1") : "—")} ms    缓冲水位：{s.ReceiverStats.ActualBufMs:F1} ms";
         AudioStatus.Text = DescribeAudio(s);
         var x = s.ReceiverStats;
@@ -95,7 +96,8 @@ public sealed partial class MainWindow : Window
     private static string DescribeAudio(SessionSnapshot s)
     {
         string followed = s.OutputEndpointState == OutputEndpointState.FollowingDefault && s.ActiveOutputEndpoint is { } active ? $"（当前默认：{active.FriendlyName} · {active.MixSampleRate / 1000.0:0.##} kHz）" : "";
-        if (s.OutputEndpointState == OutputEndpointState.EndpointMissing) return "电脑输出设备已断开，请重新选择";
+        if (s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent) followed += "（Root 专业捕获 · 锁屏不断流）";
+        if (s.OutputEndpointState == OutputEndpointState.EndpointMissing) return "电脑输出设备已断开，请重新选择" + (s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent ? "（Root 专业捕获 · 锁屏不断流）" : "");
         if (s.PeerCaptureState is PeerCaptureAuthState.AwaitingUserConsent or PeerCaptureAuthState.NotGranted or PeerCaptureAuthState.RevokedBySystem || s.PhoneMedia == StreamFlowState.WaitingAuth) return "等待手机授权" + followed;
         return (s.PhoneMedia switch { StreamFlowState.ActiveSilent => "捕获已启动，当前未检测到声音", StreamFlowState.ActiveAudible => "音频传输中", StreamFlowState.Starting => "正在启动音频捕获", StreamFlowState.ErrorRecoverable => "音频暂时中断，正在恢复", StreamFlowState.ErrorActionRequired => "音频需要操作，请检查手机授权", _ => $"音频未启动 · 手机授权：{s.PeerCaptureState} · 输出：{s.OutputEndpointState}" }) + followed;
     }
@@ -137,11 +139,13 @@ public sealed partial class MainWindow : Window
         }
     }
     private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args) { if (HomePage == null) return; var tag = (args.SelectedItem as NavigationViewItem)?.Tag?.ToString(); HomePage.Visibility = tag == "home" ? Visibility.Visible : Visibility.Collapsed; PresetsPage.Visibility = tag == "presets" ? Visibility.Visible : Visibility.Collapsed; DiagnosticsPage.Visibility = tag == "diagnostics" ? Visibility.Visible : Visibility.Collapsed; SettingsPage.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed; }
-    private void Transport_Changed(object sender, SelectionChangedEventArgs e) { if (UsbPanel == null || LanPanel == null || RndisPanel == null) return; UsbPanel.Visibility = Transport.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed; LanPanel.Visibility = Transport.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed; RndisPanel.Visibility = Transport.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed; }
+    private void Transport_Changed(object sender, SelectionChangedEventArgs e) { if (UsbPanel == null || LanPanel == null || RndisPanel == null || BtPanel == null) return; UsbPanel.Visibility = Transport.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed; LanPanel.Visibility = Transport.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed; RndisPanel.Visibility = Transport.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed; BtPanel.Visibility = Transport.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed; }
+    private async void RefreshBt_Click(object sender, RoutedEventArgs e) { try { btDevices = await session.ListBluetoothDevicesAsync(); BtDevices.Items.Clear(); foreach (var d in btDevices) BtDevices.Items.Add($"{d.Name} · {d.Address}{(d.Connected ? " · 已连接" : "")}"); if (btDevices.Count > 0) BtDevices.SelectedIndex = 0; Message.Text = $"发现 {btDevices.Count} 个已配对蓝牙设备"; } catch (Exception ex) { Message.Text = ex.Message; } }
+    private void BtDevices_Changed(object sender, SelectionChangedEventArgs e) { int index = BtDevices.SelectedIndex; if (index >= 0 && index < btDevices.Count) BtAddress.Text = btDevices[index].Address; }
     private async void RefreshAdb_Click(object sender, RoutedEventArgs e) { try { adb = await session.ListAdbDevicesAsync(CancellationToken.None); AdbDevices.Items.Clear(); foreach (var d in adb) AdbDevices.Items.Add($"{d.Model ?? "设备"} · {d.Serial} · {d.State}"); if (adb.Count > 0) AdbDevices.SelectedIndex = 0; Message.Text = $"发现 {adb.Count} 个 ADB 设备"; } catch (Exception ex) { Message.Text = ex.Message; } }
     private async void Scan_Click(object sender, RoutedEventArgs e) { try { Message.Text = "正在扫描局域网…"; discovered = await session.DiscoverLanAsync(CancellationToken.None); LanDevices.Items.Clear(); foreach (var d in discovered) LanDevices.Items.Add($"{d.DeviceName} · {d.Host}:{d.TcpPort}"); Message.Text = $"发现 {discovered.Count} 台手机"; } catch (Exception ex) { Message.Text = ex.Message; } }
     private void LanDevices_Changed(object sender, SelectionChangedEventArgs e) { if (LanDevices.SelectedIndex >= 0 && LanDevices.SelectedIndex < discovered.Count) { var d = discovered[LanDevices.SelectedIndex]; Host.Text = d.Host; Port.Text = d.TcpPort.ToString(); } }
-    private async void Connect_Click(object sender, RoutedEventArgs e) { try { Message.Text = "正在连接…"; if (Transport.SelectedIndex == 0) { if (AdbDevices.SelectedIndex < 0 || !adb[AdbDevices.SelectedIndex].IsConnected) throw new InvalidOperationException("请选择已授权的 ADB 设备。"); await session.ConnectAdbAsync(adb[AdbDevices.SelectedIndex].Serial, false, CancellationToken.None); } else if (Transport.SelectedIndex == 2) { if (!int.TryParse(RndisPort.Text, out int rndisPort) || rndisPort is < 1 or > 65535) throw new ArgumentException("请输入有效端口。"); await session.ConnectRndisAsync(RndisHost.Text.Trim(), rndisPort, false, CancellationToken.None); } else { if (!int.TryParse(Port.Text, out int port) || port is < 1 or > 65535) throw new ArgumentException("请输入有效端口。"); await session.ConnectLanAsync(Host.Text.Trim(), port, false, CancellationToken.None); } Message.Text = "已连接"; } catch (Exception ex) { Message.Text = ex.Message; } }
+    private async void Connect_Click(object sender, RoutedEventArgs e) { try { Message.Text = "正在连接…"; if (Transport.SelectedIndex == 0) { if (AdbDevices.SelectedIndex < 0 || !adb[AdbDevices.SelectedIndex].IsConnected) throw new InvalidOperationException("请选择已授权的 ADB 设备。"); await session.ConnectAdbAsync(adb[AdbDevices.SelectedIndex].Serial, false, CancellationToken.None); } else if (Transport.SelectedIndex == 2) { if (!int.TryParse(RndisPort.Text, out int rndisPort) || rndisPort is < 1 or > 65535) throw new ArgumentException("请输入有效端口。"); await session.ConnectRndisAsync(RndisHost.Text.Trim(), rndisPort, false, CancellationToken.None); } else if (Transport.SelectedIndex == 3) { await session.ConnectBluetoothAsync(BtAddress.Text.Trim(), false, CancellationToken.None); } else { if (!int.TryParse(Port.Text, out int port) || port is < 1 or > 65535) throw new ArgumentException("请输入有效端口。"); await session.ConnectLanAsync(Host.Text.Trim(), port, false, CancellationToken.None); } Message.Text = "已连接"; } catch (Exception ex) { Message.Text = ex.Message; } }
     private IReadOnlyList<RndisAdapterInfo> rndisAdapters = [];
     private async void RefreshRndis_Click(object sender, RoutedEventArgs e)
     {

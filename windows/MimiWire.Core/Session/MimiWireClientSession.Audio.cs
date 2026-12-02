@@ -55,7 +55,7 @@ public sealed partial class MimiWireClientSession
             var connection = _activeConnection;
             var config = AudioPresets.Resolve(settings, connection?.Kind ?? TransportKind.LanUdp);
             _settingsStore.Save(settings);
-            var receiver = AudioPresets.Receiver(settings);
+            var receiver = AudioPresets.Receiver(settings, connection?.Kind);
             if (_receiver.UpdateConfig(receiver) != MwStatus.Ok || _micReceiver.UpdateConfig(receiver) != MwStatus.Ok)
                 throw new ArgumentException("The audio receiver rejected this profile.", nameof(settings));
             _audioSettings = settings;
@@ -128,7 +128,7 @@ public sealed partial class MimiWireClientSession
                 if (!ReferenceEquals(_pcSender, sender))
                     throw new OperationCanceledException();
                 var connection = sender.Connection;
-                var config = AudioPresets.Resolve(_audioSettings, connection.Kind);
+                var config = AudioPresets.ResolveForTransport(_audioSettings, connection.Kind);
                 if (connection.LastPcConfig is { } last)
                     config = WithNextEpoch(config, last);
                 sender.Encoder = new CoreEncoder(config.ToEncoder());
@@ -169,7 +169,8 @@ public sealed partial class MimiWireClientSession
             var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var silence = sender.Samples.AsSpan(0, config.FrameMs * 96);
             silence.Clear();
-            if (QueuePcFrame(sender, silence, sender.NextTimestamp, MonotonicClock.NowUs + 30_000, 0x0c, written))
+            ulong deadline = MonotonicClock.NowUs + sender.Connection.Transport.MediaDeadlineUs;
+            if (QueuePcFrame(sender, silence, sender.NextTimestamp, deadline, 0x0c, written))
                 eos = written.Task;
         }
         sender.Encoder?.Dispose();
@@ -180,7 +181,8 @@ public sealed partial class MimiWireClientSession
     private async Task FinishPcStopAsync(PcAudioSender sender, string? reason, Task? eos)
     {
         if (eos is not null)
-            await eos.WaitAsync(TimeSpan.FromMilliseconds(40), CancellationToken.None)
+            await eos.WaitAsync(TimeSpan.FromMicroseconds(sender.Connection.Transport.MediaDeadlineUs + 10_000),
+                CancellationToken.None)
                 .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         lock (_sync)
             if (reason is not null && sender.Config is not null && ReferenceEquals(_activeConnection, sender.Connection))
@@ -203,8 +205,8 @@ public sealed partial class MimiWireClientSession
         }
         Span<float> stereo = sender.Samples.AsSpan(0, config.FrameMs * 96);
         int sent = 0;
-        while (sent < 4 && sender.Capture.TryReadFrame(stereo, config.FrameMs, now, out ulong timestamp, out ulong deadline,
-            out bool silent))
+        while (sent < 4 && sender.Capture.TryReadFrame(stereo, config.FrameMs, now, connection.Transport.MediaDeadlineUs,
+            out ulong timestamp, out ulong deadline, out bool silent))
         {
             sent++;
             sender.NextTimestamp = timestamp + (ulong)config.FrameMs * 48;

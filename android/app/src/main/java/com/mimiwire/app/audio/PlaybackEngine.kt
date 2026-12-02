@@ -12,14 +12,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 
-internal class PlaybackEngine(initial: StreamFormat) : AutoCloseable {
+internal class PlaybackEngine(initial: StreamFormat, bluetooth: Boolean = false) : AutoCloseable {
     private data class Binding(val format: StreamFormat, val generation: Long)
     private data class Packet(val generation: Long, val header: ByteArray, val payload: ByteArray, val arrivalUs: Long)
 
     private val active = AtomicBoolean(true)
     private val closed = AtomicBoolean()
     private val packets = ArrayBlockingQueue<Packet>(64)
-    private val receiver = CoreReceiver()
+    private val receiver = if (bluetooth) CoreReceiver(targetBufMs = 140, minBufMs = 100, maxBufMs = 240)
+        else CoreReceiver()
     private val track = try {
         openTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) ?: checkNotNull(openTrack(AudioTrack.PERFORMANCE_MODE_NONE)) {
             "Could not open a 48 kHz stereo float AudioTrack"

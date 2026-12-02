@@ -7,9 +7,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
@@ -29,6 +32,7 @@ import com.mimiwire.app.audio.IAudioSource
 import com.mimiwire.app.audio.MediaProjectionAudioSource
 import com.mimiwire.app.audio.MicAudioSource
 import com.mimiwire.app.audio.ReceiverStats
+import com.mimiwire.app.audio.RootSubmixAudioSource
 import com.mimiwire.app.audio.StreamAudioConfig
 import com.mimiwire.app.audio.SyntheticToneAudioSource
 import com.mimiwire.app.audio.ToneGenerator
@@ -46,11 +50,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
-internal enum class CaptureAuth { NotRequested, AwaitingUserConsent, Authorized, RevokedBySystem, Denied }
+internal enum class CaptureAuth {
+    NotRequested, AwaitingUserConsent, Authorized, RevokedBySystem, Denied,
+    AuthorizedPersistent, RootUnavailable, ShellDaemonStarting,
+}
 internal enum class StreamFlow { Off, WaitingAuth, Starting, ActiveSilent, ActiveAudible, ErrorRecoverable }
-internal enum class CaptureMode { Media, SyntheticTone }
+internal enum class CaptureMode { Media, SyntheticTone, RootSubmix }
 
 internal data class Dashboard(
     val listening: Boolean = false,
@@ -76,6 +85,8 @@ internal data class Dashboard(
     val micMeter: CaptureMeter? = null,
     val micProcessing: String = "voice",
     val activeConfig: StreamAudioConfig = StreamAudioConfig.DEFAULT,
+    val bluetoothListening: Boolean = false,
+    val rootAvailable: Boolean? = null,
 )
 
 internal object MimiWireRuntime {
@@ -168,6 +179,16 @@ class MimiWireService : Service() {
     private var playbackWasActive = false
     private var playbackError = false
     private val sasAuthorization = AtomicLong()
+    private val rootChecking = AtomicBoolean()
+    private var btReceiverRegistered = false
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED &&
+                intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON) {
+                server?.enableBluetoothListener()
+            }
+        }
+    }
     private var request: String? = null
     private var nextGeneration = 0L
     private var captureMute = false
@@ -175,6 +196,7 @@ class MimiWireService : Service() {
     private var foreground = false
     private var foregroundTypes = 0
     private var ticks = 0
+    private var destroyed = false
 
     private val poll = object : Runnable {
         override fun run() {
@@ -200,7 +222,6 @@ class MimiWireService : Service() {
             }
             updatePlayback()
             if (++ticks % 10 == 0) {
-                server?.keepalive()
                 val stats = server?.stats()
                 state.update { it.copy(stats = stats) }
                 MimiWireRuntime.refreshLocalAddresses()
@@ -225,7 +246,30 @@ class MimiWireService : Service() {
         telemetry = getExternalFilesDir(null)?.let(::JsonlTelemetryWriter)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "MimiWire 音频共享", NotificationManager.IMPORTANCE_LOW))
+        runCatching {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(btStateReceiver, filter, RECEIVER_EXPORTED)
+            else @Suppress("DEPRECATION") registerReceiver(btStateReceiver, filter)
+            btReceiverRegistered = true
+        }
+        probeRootAvailability(force = false)
         main.postDelayed(poll, 100)
+    }
+
+    private fun probeRootAvailability(force: Boolean) {
+        if (!force && state.value.rootAvailable != null) return
+        if (!rootChecking.compareAndSet(false, true)) return
+        if (force) state.update { it.copy(rootAvailable = null) }
+        thread(name = "mw-root-check", isDaemon = true) {
+            try {
+                val available = RootSubmixAudioSource.isRootAvailable()
+                main.post {
+                    if (!destroyed) state.update { it.copy(rootAvailable = available) }
+                }
+            } finally {
+                rootChecking.set(false)
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -240,6 +284,8 @@ class MimiWireService : Service() {
                 }
                 Commands.QR_LISTEN -> startServer()
                 Commands.STOP_SERVER -> stopSelf()
+                Commands.REFRESH_BT -> server?.enableBluetoothListener()
+                Commands.RECHECK_ROOT -> probeRootAvailability(force = true)
                 Commands.CAPTURE_WAITING -> {
                     startServer()
                     request = intent.getStringExtra(Commands.REQUEST)
@@ -259,6 +305,8 @@ class MimiWireService : Service() {
                     }
                 }
                 Commands.PROJECTION_GRANTED -> beginProjection(intent)
+                Commands.ROOT_CAPTURE_START ->
+                    beginRootCapture(intent.getBooleanExtra(Commands.MUTE_PHONE, state.value.mute))
                 Commands.CAPTURE_START -> if (BuildConfig.DEBUG &&
                     intent.getStringExtra(Commands.SOURCE) == Commands.SYNTHETIC_TONE) {
                     startServer()
@@ -314,7 +362,8 @@ class MimiWireService : Service() {
             updateNotification()
         } catch (error: Exception) {
             MimiWireRuntime.error(error.message ?: "MimiWire 启动失败")
-            if (action == Commands.PROJECTION_GRANTED || action == Commands.CAPTURE_START)
+            if (action == Commands.PROJECTION_GRANTED || action == Commands.CAPTURE_START ||
+                action == Commands.ROOT_CAPTURE_START)
                 stopCapture(error = true)
             if (server == null) stopSelf()
             if (action == Commands.TONE_START && foreground) refreshForeground()
@@ -328,8 +377,11 @@ class MimiWireService : Service() {
         MimiWireRuntime.refreshLocalAddresses()
         state.update { it.copy(listening = true, message = null) }
         lateinit var listener: MimiWireServer
-        listener = MimiWireServer(identity, MimiWireRuntime.qr, Build.MODEL, BuildConfig.VERSION_NAME,
+        listener = MimiWireServer(applicationContext, identity, MimiWireRuntime.qr, Build.MODEL, BuildConfig.VERSION_NAME,
             onLink = { link -> main.post { if (server === listener) linkChanged(link) } },
+            onBluetoothListening = { listening -> main.post {
+                if (server === listener) state.update { it.copy(bluetoothListening = listening) }
+            } },
             onSas = { challenge -> main.post {
                 if (server === listener) {
                     if (BuildConfig.DEBUG && MimiWireRuntime.autoSas) challenge?.resolve(true)
@@ -359,7 +411,7 @@ class MimiWireService : Service() {
                 }
             } },
             onPlaybackChanged = {
-                MimiWireRuntime.stream2Active = listener.playbackEngine != null
+                MimiWireRuntime.stream2Active = listener.hasActiveOrClosingPlayback()
                 main.post {
                     if (server === listener) {
                         updatePlayback()
@@ -403,6 +455,27 @@ class MimiWireService : Service() {
         beginCapture(captureSource, CaptureMode.Media, intent.getBooleanExtra(Commands.MUTE_PHONE, state.value.mute))
     }
 
+    private fun beginRootCapture(mute: Boolean) {
+        startServer()
+        if (engine != null && state.value.mode == CaptureMode.RootSubmix) return
+        val listener = server ?: return
+        if (listener.hasActiveOrClosingPlayback()) {
+            MimiWireRuntime.error("电脑声音回放（Stream 2）进行中，无法同时开启 Root 专业捕获以防声音回传；请先停止电脑回放或改用标准捕获模式。")
+            return
+        }
+        stopCapture()
+        if (!listener.tryAcquireRootCapture()) {
+            MimiWireRuntime.error("电脑声音回放（Stream 2）进行中，无法同时开启 Root 专业捕获以防声音回传；请先停止电脑回放或改用标准捕获模式。")
+            return
+        }
+        try {
+            beginCapture(RootSubmixAudioSource(packageCodePath), CaptureMode.RootSubmix, mute)
+        } catch (error: Exception) {
+            listener.releaseRootCapture()
+            throw error
+        }
+    }
+
     private fun beginCapture(input: IAudioSource, mode: CaptureMode, mute: Boolean) {
         if (engine != null) stopCapture()
         val listener = checkNotNull(server)
@@ -411,12 +484,20 @@ class MimiWireService : Service() {
         captureMute = mute
         val meter = CaptureMeter()
         state.update { it.copy(mode = mode, meter = meter, message = null) }
-        if (mode == CaptureMode.Media) setAuth(CaptureAuth.Authorized) else setAuth(CaptureAuth.NotRequested)
+        setAuth(when (mode) {
+            CaptureMode.Media -> CaptureAuth.Authorized
+            CaptureMode.RootSubmix -> CaptureAuth.ShellDaemonStarting
+            CaptureMode.SyntheticTone -> CaptureAuth.NotRequested
+        })
         setFlow(StreamFlow.Starting)
         lateinit var capture: CaptureEngine
         capture = CaptureEngine(generation, input, listener, meter,
             onStarted = { main.post {
                 if (engine === capture) {
+                    if (mode == CaptureMode.RootSubmix) {
+                        state.update { it.copy(rootAvailable = true) }
+                        setAuth(CaptureAuth.AuthorizedPersistent)
+                    }
                     applyVolume(captureMute)
                     setFlow(StreamFlow.ActiveAudible)
                     sendCaptureState(generation, false)
@@ -434,7 +515,11 @@ class MimiWireService : Service() {
     }
 
     private fun sendCaptureState(generation: Long, silent: Boolean) {
-        val detail = if (state.value.mode == CaptureMode.SyntheticTone) "synthetic_tone" else "media_projection"
+        val detail = when (state.value.mode) {
+            CaptureMode.RootSubmix -> "root_submix"
+            CaptureMode.SyntheticTone -> "synthetic_tone"
+            else -> "media_projection"
+        }
         server?.updateShare(ShareStatus(generation, if (silent) "capturing_silent" else "active", detail))
     }
 
@@ -446,6 +531,7 @@ class MimiWireService : Service() {
     ) {
         val capture = engine
         val media = source
+        val root = state.value.mode == CaptureMode.RootSubmix
         val waiting = request != null || state.value.flow == StreamFlow.WaitingAuth
         if (capture == null && media == null && !waiting && !error) return
         request = null
@@ -453,6 +539,7 @@ class MimiWireService : Service() {
         engine = null
         source = null
         capture?.close()
+        if (root || shuttingDown) server?.releaseRootCapture()
         val detail = when {
             revoked -> "projection_stopped"
             error -> "capture_error"
@@ -477,7 +564,11 @@ class MimiWireService : Service() {
                 message = if (peerStopReason == "endpoint_lost") "电脑输出设备已断开，共享已停止" else it.message,
             )
         }
-        setAuth(if (revoked) CaptureAuth.RevokedBySystem else CaptureAuth.NotRequested, detail)
+        setAuth(when {
+            revoked -> CaptureAuth.RevokedBySystem
+            error && root -> CaptureAuth.RootUnavailable
+            else -> CaptureAuth.NotRequested
+        }, detail)
         setFlow(when {
             revoked -> StreamFlow.WaitingAuth
             error -> StreamFlow.ErrorRecoverable
@@ -750,9 +841,14 @@ class MimiWireService : Service() {
         val detail = when {
             dashboard.flow == StreamFlow.WaitingAuth -> "等待授权"
             dashboard.mode == CaptureMode.SyntheticTone -> "440 Hz 合成测试音共享"
+            dashboard.mode == CaptureMode.RootSubmix -> "Root 媒体音频共享"
             dashboard.mode == CaptureMode.Media ->
-                (dashboard.link.mode?.let { if (dashboard.link.udpBound) "局域网" else if (it.telemetry == "usb_adb") "USB · ADB" else "局域网" }
-                    ?: "等待电脑连接") + " · 媒体音频共享"
+                when (dashboard.link.telemetry) {
+                    "bt_rfcomm" -> "蓝牙"
+                    "usb_adb" -> "USB · ADB"
+                    "lan_udp" -> "局域网"
+                    else -> "等待电脑连接"
+                } + " · 媒体音频共享"
             dashboard.tone -> "440 Hz 本机测试音"
             dashboard.micMeter != null -> "麦克风音频共享"
             dashboard.stream2Meter != null -> "正在播放电脑音频"
@@ -780,9 +876,14 @@ class MimiWireService : Service() {
         Intent(this, MimiWireService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE)
 
     override fun onDestroy() {
+        destroyed = true
         running = false
         pendingRequestId = null
         main.removeCallbacks(poll)
+        if (btReceiverRegistered) {
+            btReceiverRegistered = false
+            runCatching { unregisterReceiver(btStateReceiver) }
+        }
         stopCapture(shuttingDown = true)
         stopMicCapture(refresh = false)
         applyVolume(false)
@@ -790,7 +891,7 @@ class MimiWireService : Service() {
         state.value.sas?.resolve(false)
         runCatching { server?.close() }
         server = null
-        MimiWireRuntime.stream2Active = false
+        MimiWireRuntime.stream2Active = MimiWireServer.hasGlobalClosingPlayback()
         MimiWireRuntime.qr.clear()
         setWifiLock(false)
         setDiscoveryLock(false)
@@ -832,7 +933,7 @@ class MimiWireService : Service() {
                 return true
             }
             val launches = action in setOf(Commands.START_SERVER, Commands.QR_LISTEN, Commands.TONE_START,
-                Commands.CAPTURE_WAITING, Commands.CAPTURE_START, Commands.MIC_START)
+                Commands.CAPTURE_WAITING, Commands.CAPTURE_START, Commands.ROOT_CAPTURE_START, Commands.MIC_START)
             if (!running && action == Commands.FORGET_PEERS) {
                 MimiWireRuntime.qr.clear()
                 runCatching { FileIdentityStore(context.filesDir.toPath()).forgetPeers() }

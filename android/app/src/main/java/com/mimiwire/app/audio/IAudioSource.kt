@@ -5,6 +5,8 @@ internal interface IAudioSource : AutoCloseable {
     fun open()
     /** Returns the number of samples copied, or zero if audio is not yet available. */
     fun read(destination: FloatArray, offset: Int, count: Int): Int
+    /** Called from the closing thread to unblock a pending read when the source needs it. */
+    fun requestStop() = Unit
 }
 
 internal const val SAMPLE_RATE = 48_000

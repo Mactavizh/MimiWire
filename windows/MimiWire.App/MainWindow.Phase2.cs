@@ -99,6 +99,8 @@ public sealed partial class MainWindow
         if (Transport.SelectedIndex == 0)
             return AdbDevices.SelectedIndex >= 0 && AdbDevices.SelectedIndex < adb.Count
                 ? (TransportKind.UsbAdb, adb[AdbDevices.SelectedIndex].Serial, 49160) : null;
+        if (Transport.SelectedIndex == 3)
+            return !string.IsNullOrWhiteSpace(BtAddress.Text) ? (TransportKind.BtRfcomm, BtAddress.Text.Trim(), 0) : null;
         bool rndis = Transport.SelectedIndex == 2;
         string host = (rndis ? RndisHost.Text : Host.Text).Trim();
         return !string.IsNullOrWhiteSpace(host) && int.TryParse(rndis ? RndisPort.Text : Port.Text, out int port) && port is >= 1 and <= 65535
@@ -155,7 +157,7 @@ public sealed partial class MainWindow
         PcStatus.Text = $"状态：{s.PcSystem} · 配置：{s.PcAudioConfig}";
         MicStatus.Text = $"状态：{s.PhoneMic} · 手机授权：{s.PeerMicAuthState} · 输出：{s.MicOutputEndpointState} · 配置：{s.PhoneMicConfig}";
         MediaConfig.Text = $"Stream 1 配置：{s.PhoneMediaConfig}";
-        SettingsTransport.Text = $"当前传输：{(s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : s.TransportKind?.ToString() ?? "未连接")}";
+        SettingsTransport.Text = $"当前传输：{(s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : s.TransportKind == TransportKind.BtRfcomm ? "蓝牙 RFCOMM" : s.TransportKind?.ToString() ?? "未连接")}";
     }
 
     private async Task RefreshMic()
@@ -220,6 +222,7 @@ public sealed partial class MainWindow
 
     private async void Qr_Click(object sender, RoutedEventArgs e)
     {
+        if (Transport.SelectedIndex == 3) { Message.Text = "蓝牙模式请先完成系统蓝牙配对，再直接点击「连接 / SAS 连接」。"; return; }
         if (qrOpen || sasOpen || closing || Root.XamlRoot is null) return;
         if (!int.TryParse(Transport.SelectedIndex == 2 ? RndisPort.Text : Port.Text, out int port) || port is < 1 or > 65535) { Message.Text = "请输入有效端口。"; return; }
         if (Transport.SelectedIndex == 2 && string.IsNullOrWhiteSpace(RndisHost.Text)) { Message.Text = "请先填写手机 IP 地址。"; return; }

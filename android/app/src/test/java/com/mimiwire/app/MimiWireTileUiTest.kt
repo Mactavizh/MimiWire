@@ -2,6 +2,8 @@ package com.mimiwire.app
 
 import android.service.quicksettings.Tile
 import com.mimiwire.app.net.LinkInfo
+import com.mimiwire.app.service.CaptureAuth
+import com.mimiwire.app.service.CaptureMode
 import com.mimiwire.app.service.Dashboard
 import com.mimiwire.app.service.StreamFlow
 import com.mimiwire.app.service.TileUi
@@ -33,6 +35,14 @@ class MimiWireTileUiTest {
             assertEquals(sharing, computeTileUi(connected.copy(flow = flow)))
             assertEquals(sharing, computeTileUi(connected.copy(stream2Flow = flow)))
             assertEquals(sharing, computeTileUi(connected.copy(micFlow = flow)))
+        }
+    }
+
+    @Test fun persistentRootCaptureShowsSharingWhenConnected() {
+        val root = connected.copy(mode = CaptureMode.RootSubmix, auth = CaptureAuth.AuthorizedPersistent)
+        assertEquals(TileUi(Tile.STATE_ACTIVE, "已连接 · PC"), computeTileUi(root.copy(flow = StreamFlow.Starting)))
+        for (flow in listOf(StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) {
+            assertEquals(TileUi(Tile.STATE_ACTIVE, "音频共享中"), computeTileUi(root.copy(flow = flow)))
         }
     }
 }

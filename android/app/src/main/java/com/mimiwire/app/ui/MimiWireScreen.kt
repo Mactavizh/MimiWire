@@ -1,5 +1,7 @@
 package com.mimiwire.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +59,7 @@ import com.mimiwire.app.crypto.TransportMode
 import com.mimiwire.app.net.BITRATE_KBPS
 import com.mimiwire.app.net.TCP_PORT
 import com.mimiwire.app.service.CaptureAuth
+import com.mimiwire.app.service.CaptureMode
 import com.mimiwire.app.service.Dashboard
 import com.mimiwire.app.service.StreamFlow
 import kotlinx.coroutines.delay
@@ -83,6 +86,9 @@ internal fun MimiWireScreen(
     runtime: StateFlow<Dashboard>,
     onListen: (Boolean) -> Unit,
     onCapture: (Boolean) -> Unit,
+    onRootCapture: (Boolean) -> Unit,
+    onRecheckRoot: () -> Unit,
+    onBluetoothPermission: () -> Unit,
     onMute: (Boolean) -> Unit,
     onTone: (Boolean) -> Unit,
     onDiagnostic: (Boolean) -> Unit,
@@ -99,6 +105,7 @@ internal fun MimiWireScreen(
     var qr by rememberSaveable { mutableStateOf(false) }
     var health by rememberSaveable { mutableStateOf(false) }
     var processing by rememberSaveable { mutableStateOf("voice") }
+    var useRoot by rememberSaveable { mutableStateOf(false) }
     val sharing = state.flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible) ||
         state.auth == CaptureAuth.AwaitingUserConsent
 
@@ -112,13 +119,27 @@ internal fun MimiWireScreen(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            LinkCard(state, onListen, { qr = true })
+            LinkCard(state, onListen, { qr = true }, onBluetoothPermission)
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("手机媒体声音 → 电脑扬声器", style = MaterialTheme.typography.titleMedium)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !useRoot, onClick = { useRoot = false }, label = { Text("标准捕获 (免 Root)") }, enabled = !sharing)
+                        FilterChip(selected = useRoot, onClick = { useRoot = true }, label = { Text("Root 专业捕获 (免弹窗/抗锁屏)") }, enabled = !sharing && state.rootAvailable == true)
+                    }
+                    if (state.rootAvailable == false) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("未检测到 Root 权限，当前仅支持标准捕获。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = onRecheckRoot) { Text("重新检测 Root") }
+                        }
+                    }
                     Text(captureMessage(state))
                     LevelMeter(state.meter)
-                    Button(onClick = { onCapture(!sharing) }) { Text(if (sharing) "停止媒体共享" else "开始共享手机媒体") }
+                    Button(onClick = {
+                        if (sharing && state.mode == CaptureMode.RootSubmix) onRootCapture(false)
+                        else if (useRoot && !sharing) onRootCapture(true)
+                        else onCapture(!sharing)
+                    }, enabled = sharing || !useRoot || state.rootAvailable == true) { Text(if (sharing) "停止媒体共享" else "开始共享手机媒体") }
                     Setting("自动静音手机扬声器", state.mute, onMute)
                     HorizontalDivider()
                     Setting("440 Hz 本机测试音", state.tone, onTone)
@@ -198,7 +219,8 @@ internal fun MimiWireScreen(
 }
 
 @Composable
-private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> Unit) {
+private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> Unit, onBluetoothPermission: () -> Unit) {
+    val context = LocalContext.current
     val status = when {
         state.stats?.degraded == true -> "链路拥塞"
         state.link.state == "Handshaking" -> "正在验证电脑"
@@ -206,10 +228,11 @@ private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> 
         state.listening -> "等待电脑连接"
         else -> "监听已停止"
     }
-    val mode = when (state.link.mode) {
-        TransportMode.STREAM_MULTIPLEX -> "USB · ADB"
-        TransportMode.LAN_SPLIT_UDP -> if (state.link.udpBound) "局域网 · UDP" else "局域网 · 等待 UDP"
-        null -> null
+    val mode = when {
+        state.link.telemetry == "bt_rfcomm" -> "蓝牙 · RFCOMM"
+        state.link.mode == TransportMode.STREAM_MULTIPLEX -> "USB · ADB"
+        state.link.mode == TransportMode.LAN_SPLIT_UDP -> if (state.link.udpBound) "局域网 · UDP" else "局域网 · 等待 UDP"
+        else -> null
     }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -229,6 +252,14 @@ private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> 
             Text(endpoints, fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onPrimaryContainer)
             state.link.peer?.let { Text(it, color = MaterialTheme.colorScheme.onPrimaryContainer) }
+            if (state.listening) {
+                Text(if (state.bluetoothListening) "蓝牙 RFCOMM 监听中" else "蓝牙未就绪（需开启蓝牙并授予附近设备权限）", style = MaterialTheme.typography.bodySmall)
+                if (!state.bluetoothListening) {
+                    val needPerm = Build.VERSION.SDK_INT >= 31 &&
+                        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+                    TextButton(onClick = onBluetoothPermission) { Text(if (needPerm) "授予蓝牙权限" else "重试蓝牙监听") }
+                }
+            }
             TextButton(onClick = { onListen(!state.listening) }) {
                 Text(if (state.listening) "停止监听" else "启动监听")
             }
@@ -316,21 +347,26 @@ private fun SettingsSheet(state: Dashboard, onDiagnostic: (Boolean) -> Unit, onQ
     }
 }
 
-private fun captureMessage(state: Dashboard) = when (state.flow) {
-    StreamFlow.WaitingAuth -> "等待授权"
-    StreamFlow.Starting -> "正在启动捕获"
-    StreamFlow.ActiveSilent -> "捕获已启动，当前未检测到声音"
-    StreamFlow.ActiveAudible -> if (state.link.state == "Connected" &&
-        (state.link.mode == TransportMode.STREAM_MULTIPLEX || state.link.udpBound)) "音频传输中" else "捕获已启动，等待电脑连接"
-    StreamFlow.ErrorRecoverable -> "音频捕获已停止"
-    StreamFlow.Off -> "等待开始共享"
+private fun captureMessage(state: Dashboard) = when (state.auth) {
+    CaptureAuth.AuthorizedPersistent -> "Root 专业捕获中（锁屏不断流）"
+    CaptureAuth.ShellDaemonStarting -> "正在启动 Root 捕获守护进程…"
+    CaptureAuth.RootUnavailable -> "Root 权限不可用"
+    else -> when (state.flow) {
+        StreamFlow.WaitingAuth -> "等待授权"
+        StreamFlow.Starting -> "正在启动捕获"
+        StreamFlow.ActiveSilent -> "捕获已启动，当前未检测到声音"
+        StreamFlow.ActiveAudible -> if (state.link.state == "Connected" &&
+            (state.link.mode == TransportMode.STREAM_MULTIPLEX || state.link.udpBound)) "音频传输中" else "捕获已启动，等待电脑连接"
+        StreamFlow.ErrorRecoverable -> "音频捕获已停止"
+        StreamFlow.Off -> "等待开始共享"
+    }
 }
 
 @Composable
 private fun Presets(state: Dashboard, onPreset: (Int, StreamAudioConfig) -> Unit) {
     val udp = state.link.mode == TransportMode.LAN_SPLIT_UDP
     val audio = LocalContext.current.getSystemService(android.media.AudioManager::class.java)
-    val bluetooth = audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any {
+    val bluetooth = state.link.telemetry == "bt_rfcomm" || audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any {
         it.type in setOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER)
     }
     val configs = listOf(
@@ -353,7 +389,7 @@ private fun Presets(state: Dashboard, onPreset: (Int, StreamAudioConfig) -> Unit
                 }, label = { Text(label) })
             }
         }
-        if (bluetooth) Text("蓝牙设备连接时不支持未压缩 PCM。", style = MaterialTheme.typography.bodySmall)
+        if (bluetooth) Text("蓝牙连接时不支持未压缩 PCM，推荐使用蓝牙抗卡顿档。", style = MaterialTheme.typography.bodySmall)
         Diagnostics(state)
     } }
 }
