@@ -26,6 +26,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -66,6 +67,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.log10
+import kotlin.math.roundToInt
 
 @Composable
 internal fun MimiWireTheme(content: @Composable () -> Unit) {
@@ -90,13 +92,19 @@ internal fun MimiWireScreen(
     onRecheckRoot: () -> Unit,
     onBluetoothPermission: () -> Unit,
     onMute: (Boolean) -> Unit,
+    onRestoreLegacyVolume: () -> Unit = {},
+    onDismissLegacyVolume: () -> Unit = {},
     onTone: (Boolean) -> Unit,
     onDiagnostic: (Boolean) -> Unit,
     onQr: (String) -> Boolean,
     onMic: (Boolean, String) -> Unit,
     onStream2Mute: (Boolean) -> Unit,
+    onStream2Volume: (Float) -> Unit,
+    onStream2VolumeFinished: () -> Unit = {},
     onStream2Stop: () -> Unit,
     onStream4Mute: (Boolean) -> Unit,
+    onStream4Volume: (Float) -> Unit,
+    onStream4VolumeFinished: () -> Unit = {},
     onStream4Stop: () -> Unit,
     onStream4Record: (Boolean) -> Unit,
     onPreset: (Int, StreamAudioConfig) -> Unit,
@@ -143,7 +151,17 @@ internal fun MimiWireScreen(
                         else if (useRoot && !sharing) onRootCapture(true)
                         else onCapture(!sharing)
                     }, enabled = sharing || !useRoot || state.rootAvailable == true) { Text(if (sharing) "停止媒体共享" else "开始共享手机媒体") }
-                    Setting("自动静音手机扬声器", state.mute, onMute)
+                    Setting(if (state.sourceMutedActive) "自动静音手机扬声器（已静音）" else "自动静音手机扬声器", state.mute, onMute)
+                    val sourceMuteHint = state.sourceMuteHint
+                    if (!sourceMuteHint.isNullOrBlank()) {
+                        Text(sourceMuteHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (state.hasLegacyVolumeRecord) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = onRestoreLegacyVolume) { Text("恢复当前设备音量") }
+                            TextButton(onClick = onDismissLegacyVolume) { Text("清除旧记录") }
+                        }
+                    }
                     HorizontalDivider()
                     Setting("440 Hz 本机测试音", state.tone, onTone)
                 }
@@ -160,6 +178,7 @@ internal fun MimiWireScreen(
                     })
                     LevelMeter(state.stream2Meter)
                     Setting("静音电脑声音", state.stream2Muted, onStream2Mute)
+                    VolumeControl("电脑声音音量", state.stream2Volume, onStream2Volume, onStream2VolumeFinished)
                     if (state.stream2Flow != StreamFlow.Off) {
                         TextButton(onClick = onStream2Stop) { Text("停止电脑播放") }
                         state.stream2Stats?.let { Text(String.format(Locale.ROOT, "缓冲水位 %.1f ms · 漂移 %.1f ppm · 欠载 %d · PLC 帧 %d", it.actualBufMs, it.driftPpm, it.underruns, it.plcFrames), style = MaterialTheme.typography.bodySmall) }
@@ -200,6 +219,7 @@ internal fun MimiWireScreen(
                 })
                 LevelMeter(state.stream4Meter)
                 Setting("静音电脑麦监听", state.stream4Muted, onStream4Mute)
+                VolumeControl("电脑麦监听音量", state.stream4Volume, onStream4Volume, onStream4VolumeFinished)
                 if (state.stream4Flow != StreamFlow.Off) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { onStream4Record(state.stream4RecordingPath == null) }) {
@@ -297,6 +317,24 @@ private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> 
                 TextButton(onClick = onQr) { Text("扫码配对") }
             }
         }
+    }
+}
+
+@Composable
+private fun VolumeControl(
+    label: String,
+    value: Float,
+    onChange: (Float) -> Unit,
+    onChangeFinished: () -> Unit = {},
+) {
+    Column {
+        Text("$label：${(value * 100f).roundToInt()}%", style = MaterialTheme.typography.bodyMedium)
+        Slider(
+            value = value.coerceIn(0f, 2f),
+            onValueChange = onChange,
+            onValueChangeFinished = onChangeFinished,
+            valueRange = 0f..2f,
+        )
     }
 }
 

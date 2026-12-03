@@ -41,6 +41,11 @@ public sealed record SessionSnapshot
     public float PeakL { get; init; }
     public float PeakR { get; init; }
     public bool LocalMuted { get; init; }
+    public float LocalVolume { get; init; } = 1.0f;
+    public bool MutePcSpeakersWhenStreaming { get; init; }
+    public bool PcSpeakerMutedByMimiWire { get; init; }
+    public bool PcSpeakerRestorePending { get; init; }
+    public bool PcSourceMuteConflictsWithStream1 { get; init; }
     public float PcPeakL { get; init; }
     public float PcPeakR { get; init; }
     public float PcMicPeakL { get; init; }
@@ -49,6 +54,7 @@ public sealed record SessionSnapshot
     public float MicPeakL { get; init; }
     public float MicPeakR { get; init; }
     public bool MicMuted { get; init; }
+    public float MicVolume { get; init; } = 1.0f;
     public OutputEndpointState MicOutputEndpointState { get; init; } = OutputEndpointState.EndpointMissing;
     public RenderEndpoint? ActiveMicEndpoint { get; init; }
     public PeerCaptureAuthState PeerMicAuthState { get; init; } = PeerCaptureAuthState.NotGranted;

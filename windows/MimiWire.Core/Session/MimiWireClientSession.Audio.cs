@@ -17,6 +17,8 @@ public sealed partial class MimiWireClientSession
     private WasapiRenderer? _micRenderer;
     private Task? _micSelection;
     private EndpointStatus _micEndpoint = new(OutputEndpointState.EndpointMissing, null);
+    private Task? _pcMuteReconciliation;
+    private bool _pcMuteReconcileRequested;
 
     private sealed class PcAudioSender(Connection connection, bool mic, bool syntheticTone, string? endpointId)
     {
@@ -53,8 +55,9 @@ public sealed partial class MimiWireClientSession
         lock (_sync) return _audioSettings;
     }
 
-    public Task ApplyAudioSettingsAsync(AudioSettings settings, CancellationToken ct = default) => Task.Run(() =>
+    public Task ApplyAudioSettingsAsync(AudioSettings settings, CancellationToken ct = default) => Task.Run(async () =>
     {
+        Task reconciliation;
         lock (_sync)
         {
             ct.ThrowIfCancellationRequested();
@@ -65,26 +68,115 @@ public sealed partial class MimiWireClientSession
             var receiver = AudioPresets.Receiver(settings, connection?.Kind);
             if (_receiver.UpdateConfig(receiver) != MwStatus.Ok || _micReceiver.UpdateConfig(receiver) != MwStatus.Ok)
                 throw new ArgumentException("The audio receiver rejected this profile.", nameof(settings));
+            bool localVolumeChanged = settings.PhoneMediaVolume != _audioSettings.PhoneMediaVolume;
+            bool micVolumeChanged = settings.PhoneMicVolume != _audioSettings.PhoneMicVolume;
+            if (localVolumeChanged)
+                _pump.Gain = settings.PhoneMediaVolume;
+            if (micVolumeChanged)
+                _micPump.Gain = settings.PhoneMicVolume;
             _audioSettings = settings;
-            Publish(s => s with { ActivePresetId = settings.ActivePreset });
-            if (connection is null)
-                return;
-            if (_pcSender is { Config: not null } pc)
-                ConfigurePcAudio(pc, config);
-            if (_pcMicSender is { Config: not null } pcMic)
-                ConfigurePcAudio(pcMic, config);
-            if (connection.Media.Receiving)
+            _settingsDirty = false;
+            Publish(s => s with
             {
-                connection.Media.PendingPresetProposal = null;
-                connection.SendJson(config.Control("config_propose", 1));
-            }
-            if (connection.Mic.Receiving)
+                ActivePresetId = settings.ActivePreset,
+                LocalVolume = localVolumeChanged ? settings.PhoneMediaVolume : s.LocalVolume,
+                MicVolume = micVolumeChanged ? settings.PhoneMicVolume : s.MicVolume,
+                MutePcSpeakersWhenStreaming = settings.MutePcSpeakersWhenStreaming
+            });
+            reconciliation = ReconcilePcSpeakerMute();
+            if (connection is not null)
             {
-                connection.Mic.PendingPresetProposal = null;
-                connection.SendJson(config.Control("config_propose", 3));
+                if (_pcSender is { Config: not null } pc)
+                    ConfigurePcAudio(pc, config);
+                if (_pcMicSender is { Config: not null } pcMic)
+                    ConfigurePcAudio(pcMic, config);
+                if (connection.Media.Receiving)
+                {
+                    connection.Media.PendingPresetProposal = null;
+                    connection.SendJson(config.Control("config_propose", 1));
+                }
+                if (connection.Mic.Receiving)
+                {
+                    connection.Mic.PendingPresetProposal = null;
+                    connection.SendJson(config.Control("config_propose", 3));
+                }
             }
         }
+        await reconciliation.ConfigureAwait(false);
     }, ct);
+
+    public void SetMutePcSpeakersWhenStreaming(bool enabled)
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _audioSettings = _audioSettings with { MutePcSpeakersWhenStreaming = enabled };
+            _settingsDirty = true;
+            Publish(s => s with { MutePcSpeakersWhenStreaming = enabled });
+            _ = ReconcilePcSpeakerMute();
+            PersistAudioLevelsLocked();
+        }
+    }
+
+    private void OnPcSpeakerMuteChanged() => _ = ReconcilePcSpeakerMute();
+
+    private Task ReconcilePcSpeakerMute()
+    {
+        lock (_sync)
+        {
+            if (_pcMuteController is null || _disposed)
+                return Task.CompletedTask;
+            _pcMuteReconcileRequested = true;
+            if (_pcMuteReconciliation is null || _pcMuteReconciliation.IsCompleted)
+                _pcMuteReconciliation = Task.Run(() => RunPcMuteReconciliation(_pcMuteController));
+            return _pcMuteReconciliation;
+        }
+    }
+
+    private void RunPcMuteReconciliation(PcSpeakerMuteController controller)
+    {
+        while (true)
+        {
+            lock (_sync)
+            {
+                if (_disposed || !_pcMuteReconcileRequested)
+                {
+                    _pcMuteReconciliation = null;
+                    return;
+                }
+                _pcMuteReconcileRequested = false;
+            }
+
+            string? defaultRenderId = controller.GetDefaultRenderEndpointId();
+            bool conflict, shouldMutePc;
+            lock (_sync)
+            {
+                if (_disposed)
+                    continue;
+                bool stream2Active = _pcSender is not null;
+                var endpoint = Volatile.Read(ref _endpoint);
+                bool stream1UsingSameDefaultEndpoint = _activeConnection?.Media.Receiving == true && !_snapshot.LocalMuted &&
+                    (endpoint.State == OutputEndpointState.FollowingDefault || defaultRenderId is not null &&
+                        string.Equals(endpoint.Endpoint?.EndpointId, defaultRenderId, StringComparison.OrdinalIgnoreCase));
+                bool muteRequested = _audioSettings.MutePcSpeakersWhenStreaming && stream2Active;
+                conflict = muteRequested && stream1UsingSameDefaultEndpoint;
+                shouldMutePc = muteRequested && !conflict;
+            }
+
+            // Use the same device ID that was checked for a conflict, even if Windows changes default mid-call.
+            controller.SetDesiredMuted(shouldMutePc, defaultRenderId);
+            bool muted = controller.IsMutedByController;
+            bool restorePending = controller.IsRestorePending;
+            lock (_sync)
+                if (!_disposed)
+                    _snapshot = _snapshot with
+                    {
+                        PcSourceMuteConflictsWithStream1 = conflict,
+                        PcSpeakerMutedByMimiWire = muted,
+                        PcSpeakerRestorePending = restorePending
+                    };
+        }
+    }
 
     public Task StartPcAudioAsync(CancellationToken ct = default) => StartPcAudioAsync(false, ct);
 
@@ -142,6 +234,8 @@ public sealed partial class MimiWireClientSession
                         sender = PcSender(mic) = new PcAudioSender(connection, mic, syntheticTone,
                             _snapshot.SelectedPcMicEndpointId);
                         PublishPcFlow(mic, StreamFlowState.Starting);
+                        if (!mic)
+                            _ = ReconcilePcSpeakerMute();
                         sender.Initialization = InitializePcAudioAsync(sender);
                         startedHere = true;
                     }
@@ -206,7 +300,7 @@ public sealed partial class MimiWireClientSession
         lock (_sync)
         {
             _pcAudioStopEpoch++;
-            return StopPcAudioLocked("user_stop");
+            return Task.WhenAll(StopPcAudioLocked("user_stop"), ReconcilePcSpeakerMute());
         }
     }
 
@@ -229,6 +323,8 @@ public sealed partial class MimiWireClientSession
         if (PcSender(mic) is not { } sender)
             return stopping;
         PcSender(mic) = null;
+        if (!mic)
+            _ = ReconcilePcSpeakerMute();
         if (mic) _pcMicCaptureDone = sender.Capture.Completion;
         else _pcCaptureDone = sender.Capture.Completion;
         sender.Capture.Dispose();
@@ -463,7 +559,7 @@ public sealed partial class MimiWireClientSession
                     _connection?.Cancel();
             }
             Publish(s => s with { PhoneMedia = StreamFlowState.Off, PhoneMediaConfig = null });
-            return Task.CompletedTask;
+            return ReconcilePcSpeakerMute();
         }
     }
 
@@ -492,11 +588,42 @@ public sealed partial class MimiWireClientSession
         }
     }
 
-    public void SetMicVolume(float gain)
+    public void SetMicVolume(float gain, bool persist = false) => SetReceiverVolume(gain, persist, mic: true);
+
+    private void SetReceiverVolume(float gain, bool persist, bool mic)
     {
         if (!float.IsFinite(gain) || gain is < 0 or > 4)
             throw new ArgumentOutOfRangeException(nameof(gain));
-        _micPump.Gain = gain;
+        var pump = mic ? _micPump : _pump;
+        pump.Gain = gain;
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            // Match the last settings update if concurrent callers wrote the lock-free gain out of order.
+            pump.Gain = gain;
+            float storedGain = Math.Clamp(gain, 0f, 2f);
+            _audioSettings = mic ? _audioSettings with { PhoneMicVolume = storedGain }
+                : _audioSettings with { PhoneMediaVolume = storedGain };
+            _settingsDirty = true;
+            _snapshot = mic ? _snapshot with { MicVolume = gain } : _snapshot with { LocalVolume = gain };
+            if (persist)
+                PersistAudioLevelsLocked();
+        }
+    }
+
+    public void PersistAudioLevels()
+    {
+        lock (_sync)
+            PersistAudioLevelsLocked();
+    }
+
+    private void PersistAudioLevelsLocked()
+    {
+        if (!_settingsDirty)
+            return;
+        if (!_settingsStore.IsEphemeral)
+            _settingsStore.Save(_audioSettings);
+        _settingsDirty = false;
     }
 
     private Connection RequireConnection()

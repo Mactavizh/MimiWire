@@ -17,6 +17,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     private readonly AudioOutputPump _micPump;
     private readonly SettingsStore _settingsStore;
     private AudioSettings _audioSettings;
+    private bool _settingsDirty;
+    private readonly PcSpeakerMuteController? _pcMuteController;
     private readonly JsonlTelemetryWriter _telemetry;
     private readonly bool _silentSink;
     private SessionSnapshot _snapshot = new();
@@ -37,32 +39,60 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
 
     public MimiWireClientSession(string? identityPath, string? telemetryPath, bool silentSink, string? settingsPath,
         bool ephemeralIdentity = false)
+        : this(identityPath, telemetryPath, silentSink, settingsPath, ephemeralIdentity, muteBackend: null, pendingMutePath: null)
+    { }
+
+    internal MimiWireClientSession(string? identityPath, string? telemetryPath, bool silentSink, string? settingsPath,
+        bool ephemeralIdentity, IEndpointMuteBackend? muteBackend, string? pendingMutePath)
     {
         _identity = new IdentityStore(ephemeralIdentity ? null : identityPath, ephemeral: ephemeralIdentity);
         _settingsStore = new SettingsStore(settingsPath, ephemeral: ephemeralIdentity || (settingsPath is null && identityPath is not null));
         _audioSettings = _settingsStore.Load();
-        _snapshot = _snapshot with { ActivePresetId = _audioSettings.ActivePreset };
+        _snapshot = _snapshot with
+        {
+            ActivePresetId = _audioSettings.ActivePreset,
+            LocalVolume = _audioSettings.PhoneMediaVolume,
+            MicVolume = _audioSettings.PhoneMicVolume,
+            MutePcSpeakersWhenStreaming = _audioSettings.MutePcSpeakersWhenStreaming
+        };
         var receiverConfig = AudioPresets.Receiver(_audioSettings);
         _receiver = new CoreReceiver(receiverConfig);
-        _pump = new AudioOutputPump(_receiver);
+        _pump = new AudioOutputPump(_receiver) { Gain = _audioSettings.PhoneMediaVolume };
         _silentSink = silentSink;
         try
         {
             _micReceiver = new CoreReceiver(receiverConfig);
-            _micPump = new AudioOutputPump(_micReceiver);
+            _micPump = new AudioOutputPump(_micReceiver) { Gain = _audioSettings.PhoneMicVolume };
             _telemetry = new JsonlTelemetryWriter(telemetryPath ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "logs",
                 $"pc-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.jsonl"));
+            if (!silentSink || muteBackend is not null)
+            {
+                var backend = muteBackend ?? new WasapiEndpointMuteBackend();
+                bool ephemeralJournal = muteBackend is not null && pendingMutePath is null && _settingsStore.IsEphemeral;
+                try { _pcMuteController = new PcSpeakerMuteController(backend, pendingMutePath, ephemeralJournal); }
+                catch { backend.Dispose(); throw; }
+                _pcMuteController.StateChanged += OnPcSpeakerMuteChanged;
+                _pcMuteController.DefaultRenderEndpointChanged += OnPcSpeakerMuteChanged;
+                if (_pcMuteController.IsMutedByController || _pcMuteController.IsRestorePending)
+                    _snapshot = _snapshot with
+                    {
+                        PcSpeakerMutedByMimiWire = _pcMuteController.IsMutedByController,
+                        PcSpeakerRestorePending = _pcMuteController.IsRestorePending
+                    };
+            }
         }
         catch
         {
+            _telemetry?.Dispose();
             _micReceiver?.Dispose();
             _receiver.Dispose();
             throw;
         }
         if (silentSink)
         {
-            _endpoint = new(OutputEndpointState.Ready, null);
+            if (muteBackend is null)
+                _endpoint = new(OutputEndpointState.Ready, null);
             _micEndpoint = new(OutputEndpointState.Ready, null);
         }
     }
@@ -319,6 +349,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         }
         await selection.ConfigureAwait(false);
         PublishEndpoint();
+        await ReconcilePcSpeakerMute().ConfigureAwait(false);
     }
 
     public Task UpdateReceiverConfigAsync(MwReceiverConfig cfg) => Task.Run(() =>
@@ -329,16 +360,15 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
 
     public void SetLocalMuted(bool muted)
     {
-        _pump.Muted = muted;
-        Publish(s => s with { LocalMuted = muted });
+        lock (_sync)
+        {
+            _pump.Muted = muted;
+            Publish(s => s with { LocalMuted = muted });
+            _ = ReconcilePcSpeakerMute();
+        }
     }
 
-    public void SetLocalVolume(float gain)
-    {
-        if (!float.IsFinite(gain) || gain is < 0 or > 4)
-            throw new ArgumentOutOfRangeException(nameof(gain));
-        _pump.Gain = gain;
-    }
+    public void SetLocalVolume(float gain, bool persist = false) => SetReceiverVolume(gain, persist, mic: false);
 
     public Task DisconnectAsync() => DisconnectAsync(null);
 
@@ -477,19 +507,25 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         }
     }
 
-    private void PublishEndpoint() => Publish(s =>
+    private void PublishEndpoint()
     {
-        var status = Volatile.Read(ref _endpoint);
-        bool recovered = status.State != OutputEndpointState.EndpointMissing && s.PhoneMedia == StreamFlowState.ErrorActionRequired;
-        if (!recovered && s.OutputEndpointState == status.State && s.ActiveOutputEndpoint == status.Endpoint)
-            return s;
-        return s with
+        lock (_sync)
         {
-            OutputEndpointState = status.State, ActiveOutputEndpoint = status.Endpoint,
-            PhoneMedia = recovered ? StreamFlowState.Off : s.PhoneMedia,
-            StatusMessage = recovered ? "输出设备已恢复" : status.Detail ?? s.StatusMessage
-        };
-    });
+            var status = Volatile.Read(ref _endpoint);
+            bool recovered = status.State != OutputEndpointState.EndpointMissing && _snapshot.PhoneMedia == StreamFlowState.ErrorActionRequired;
+            bool endpointChanged = _snapshot.OutputEndpointState != status.State || _snapshot.ActiveOutputEndpoint != status.Endpoint;
+            if (!recovered && !endpointChanged)
+                return;
+            Publish(s => s with
+            {
+                OutputEndpointState = status.State, ActiveOutputEndpoint = status.Endpoint,
+                PhoneMedia = recovered ? StreamFlowState.Off : s.PhoneMedia,
+                StatusMessage = recovered ? "输出设备已恢复" : status.Detail ?? s.StatusMessage
+            });
+            if (endpointChanged)
+                _ = ReconcilePcSpeakerMute();
+        }
+    }
 
     private void Publish(Func<SessionSnapshot, SessionSnapshot> update)
     {
@@ -512,18 +548,39 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        Task? reconciliation;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
+            reconciliation = _pcMuteReconciliation;
             ClearQrOffer();
         }
-        await DisconnectAsync().ConfigureAwait(false);
-        _renderer?.Dispose();
-        _micRenderer?.Dispose();
-        _micReceiver.Dispose();
-        _receiver.Dispose();
-        _connection?.Dispose();
-        lock (_sync) _telemetry.Dispose();
+        try { await DisconnectAsync().ConfigureAwait(false); }
+        finally
+        {
+            if (reconciliation is not null)
+                await reconciliation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (_pcMuteController is not null)
+            {
+                _pcMuteController.StateChanged -= OnPcSpeakerMuteChanged;
+                _pcMuteController.DefaultRenderEndpointChanged -= OnPcSpeakerMuteChanged;
+                _pcMuteController.Dispose();
+            }
+            _renderer?.Dispose();
+            _micRenderer?.Dispose();
+            _micReceiver.Dispose();
+            _receiver.Dispose();
+            _connection?.Dispose();
+            lock (_sync)
+            {
+                try { PersistAudioLevelsLocked(); }
+                finally
+                {
+                    _snapshot = _snapshot with { PcSpeakerMutedByMimiWire = false, PcSourceMuteConflictsWithStream1 = false };
+                    _telemetry.Dispose();
+                }
+            }
+        }
     }
 }

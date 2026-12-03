@@ -2,6 +2,7 @@ package com.mimiwire.app.audio
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.os.Process
@@ -11,12 +12,25 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.tanh
+import kotlin.math.withSign
+
+internal fun softClip(sample: Float): Float {
+    if (!sample.isFinite()) return 0f
+    val magnitude = abs(sample)
+    if (magnitude <= 0.85f) return sample
+    val compressed = 0.85f + 0.15f * tanh(((magnitude - 0.85f) / 0.15f).toDouble()).toFloat()
+    return compressed.withSign(sample).coerceIn(-1f, 1f)
+}
 
 internal class PlaybackEngine(
     initial: StreamFormat,
     bluetooth: Boolean = false,
     private val streamId: Int = 2,
     initialMuted: Boolean = false,
+    initialGain: Float = 1f,
+    initialIsolateFromMusic: Boolean = false,
 ) : AutoCloseable {
     private data class Binding(val format: StreamFormat, val generation: Long)
     private data class Packet(val generation: Long, val header: ByteArray, val payload: ByteArray, val arrivalUs: Long)
@@ -26,8 +40,10 @@ internal class PlaybackEngine(
     private val packets = ArrayBlockingQueue<Packet>(64)
     private val receiver = if (bluetooth) CoreReceiver(targetBufMs = 140, minBufMs = 100, maxBufMs = 240)
         else CoreReceiver()
-    private val track = try {
-        openTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) ?: checkNotNull(openTrack(AudioTrack.PERFORMANCE_MODE_NONE)) {
+    private val trackLock = Any()
+    private val swapMonitor = Object()
+    private var track = try {
+        checkNotNull(openTrack(initialIsolateFromMusic)) {
             "Could not open a 48 kHz stereo float AudioTrack"
         }
     } catch (error: Throwable) {
@@ -37,9 +53,13 @@ internal class PlaybackEngine(
     @Volatile private var binding = Binding(initial, 0)
     @Volatile private var dspGeneration = 0L
     @Volatile var muted = initialMuted
+    @Volatile var isolateFromMusic = initialIsolateFromMusic
+    @Volatile private var activeIsolated = initialIsolateFromMusic
+    @Volatile private var swapFailedFor: Boolean? = null
+    val isIsolated: Boolean get() = activeIsolated
     @Volatile var recorder: WavRecorder? = null
-    @Volatile var linearGain = 1f
-        set(value) { field = if (value.isFinite()) value.coerceIn(0f, 4f) else 1f }
+    @Volatile var linearGain = sanitizeGain(initialGain)
+        set(value) { field = sanitizeGain(value) }
     @Volatile var stats: ReceiverStats? = null
         private set
     @Volatile var failure: String? = null
@@ -47,9 +67,10 @@ internal class PlaybackEngine(
     val meter = CaptureMeter()
     val format: StreamFormat get() = binding.format
     private val dsp = thread(isDaemon = true, name = "mw-rx-dsp", start = false) { process() }
-    private val render = thread(isDaemon = true, name = "mw-rx-render", start = false) { render() }
+    private val render = thread(isDaemon = true, name = "mw-rx-render", start = false) { render(initialIsolateFromMusic) }
 
-    fun start() {
+    fun start() = synchronized(trackLock) {
+        check(active.get())
         track.play()
         dsp.start()
         render.start()
@@ -95,7 +116,28 @@ internal class PlaybackEngine(
         }
     }
 
-    private fun render() = worker {
+    fun setIsolateFromMusicSync(isolated: Boolean, timeoutMs: Long = 350L): Boolean {
+        synchronized(swapMonitor) {
+            if (swapFailedFor == isolated) swapFailedFor = null
+            isolateFromMusic = isolated
+            if (activeIsolated == isolated) return true
+            if (!active.get()) return false
+            val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+            while (active.get() && activeIsolated != isolated && swapFailedFor != isolated) {
+                val remainMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainMs <= 0) break
+                try {
+                    swapMonitor.wait(remainMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return activeIsolated == isolated
+        }
+    }
+
+    private fun render(initialIsolateFromMusic: Boolean) = worker {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val pcm = FloatArray(BLOCK_SAMPLES)
         val timestamp = AudioTimestamp()
@@ -103,20 +145,49 @@ internal class PlaybackEngine(
         var generation = 0L
         var written = 0L
         var played = 0L
+        var currentIsolated = initialIsolateFromMusic
+        var renderTrack = synchronized(trackLock) { track }
         while (active.get()) {
+            val desired = isolateFromMusic
+            if (desired != currentIsolated && swapFailedFor != desired) {
+                val replacement = openTrack(desired)
+                if (replacement != null) {
+                    if (!replaceTrack(replacement)) break
+                    renderTrack = replacement
+                    written = 0
+                    played = 0
+                    origin = System.nanoTime()
+                    currentIsolated = desired
+                    synchronized(swapMonitor) {
+                        activeIsolated = desired
+                        swapFailedFor = null
+                        swapMonitor.notifyAll()
+                    }
+                } else {
+                    synchronized(swapMonitor) {
+                        swapFailedFor = desired
+                        swapMonitor.notifyAll()
+                    }
+                }
+            }
             val expected = binding.generation
             if (expected != generation) {
-                track.pause()
-                track.flush()
-                if (!active.get()) break
-                track.play()
+                val restarted = synchronized(trackLock) {
+                    if (!active.get()) false else {
+                        renderTrack.pause()
+                        renderTrack.flush()
+                        renderTrack.play()
+                        true
+                    }
+                }
+                if (!restarted) break
                 written = 0
                 played = 0
                 origin = System.nanoTime()
                 generation = expected
             }
             val now = System.nanoTime()
-            val estimate = if (track.getTimestamp(timestamp) && timestamp.nanoTime >= origin) {
+            val estimate = if (renderTrack.getTimestamp(timestamp) && timestamp.nanoTime >= origin) {
                 timestamp.framePosition + elapsedFrames(now - timestamp.nanoTime)
             } else {
                 elapsedFrames(now - origin)
@@ -130,18 +201,39 @@ internal class PlaybackEngine(
             recorder?.offerPcmFloat(pcm, pcm.size)
             val gain = if (muted) 0f else linearGain
             for (i in pcm.indices) {
-                val sample = pcm[i] * gain
-                pcm[i] = if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
+                pcm[i] = softClip(pcm[i] * gain)
             }
             meter.measure(pcm, pcm.size, us)
             var offset = 0
             while (offset < pcm.size && active.get() && binding.generation == generation) {
-                val count = track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+                val count = renderTrack.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
                 if (!active.get()) break
                 check(count > 0 && count % 2 == 0) { "AudioTrack write failed: $count" }
                 offset += count
                 written += count / 2
             }
+        }
+    }
+
+    private fun replaceTrack(replacement: AudioTrack): Boolean {
+        var installed = false
+        try {
+            val previous = synchronized(trackLock) {
+                if (!active.get()) return false
+                replacement.play()
+                val previous = track
+                track = replacement
+                installed = true
+                previous
+            }
+            try {
+                previous.stop()
+            } finally {
+                previous.release()
+            }
+            return true
+        } finally {
+            if (!installed) replacement.release()
         }
     }
 
@@ -151,22 +243,28 @@ internal class PlaybackEngine(
         } catch (error: Exception) {
             if (active.compareAndSet(true, false)) {
                 failure = error.message ?: "Stream $streamId playback failed"
+                synchronized(swapMonitor) { swapMonitor.notifyAll() }
                 LockSupport.unpark(dsp)
-                runCatching { track.pause() }
+                synchronized(trackLock) { runCatching { track.pause() } }
             }
         }
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        active.set(false)
+        val finalTrack = synchronized(trackLock) {
+            active.set(false)
+            track.also {
+                runCatching { it.pause() }
+                runCatching { it.flush() }
+                runCatching { it.stop() }
+            }
+        }
+        synchronized(swapMonitor) { swapMonitor.notifyAll() }
         LockSupport.unpark(dsp)
-        runCatching { track.pause() }
-        runCatching { track.flush() }
-        runCatching { track.stop() }
         joinWorkers(dsp, render)
         try {
-            track.release()
+            finalTrack.release()
         } finally {
             receiver.close()
         }
@@ -176,15 +274,31 @@ internal class PlaybackEngine(
     companion object {
         private fun elapsedFrames(nanos: Long) = nanos.coerceAtLeast(0) / 1_000 * SAMPLE_RATE / 1_000_000
 
-        private fun openTrack(performance: Int): AudioTrack? {
+        private fun sanitizeGain(gain: Float) = if (gain.isFinite()) gain.coerceIn(0f, 4f) else 1f
+
+        fun isolatedVolumeStream(): Int = playbackAttributes(isolateFromMusic = true).volumeControlStream
+
+        fun supportsMusicMuteIsolation(): Boolean = isolatedVolumeStream().let {
+            it != AudioManager.STREAM_MUSIC && it != AudioManager.USE_DEFAULT_STREAM_TYPE
+        }
+
+        private fun playbackAttributes(isolateFromMusic: Boolean): AudioAttributes = AudioAttributes.Builder()
+            .setUsage(if (isolateFromMusic) AudioAttributes.USAGE_ASSISTANT else AudioAttributes.USAGE_MEDIA)
+            .setContentType(if (isolateFromMusic) AudioAttributes.CONTENT_TYPE_UNKNOWN else AudioAttributes.CONTENT_TYPE_MUSIC)
+            .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+            .build()
+
+        private fun openTrack(isolateFromMusic: Boolean): AudioTrack? =
+            openTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY, isolateFromMusic)
+                ?: openTrack(AudioTrack.PERFORMANCE_MODE_NONE, isolateFromMusic)
+
+        private fun openTrack(performance: Int, isolateFromMusic: Boolean): AudioTrack? {
             val channels = AudioFormat.CHANNEL_OUT_STEREO
             val encoding = AudioFormat.ENCODING_PCM_FLOAT
             val minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, channels, encoding)
             if (minimum <= 0) return null
             val track = runCatching {
-                val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE).build()
+                val attributes = playbackAttributes(isolateFromMusic)
                 val format = AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
                     .setChannelMask(channels).setEncoding(encoding).build()
                 AudioTrack.Builder().setAudioAttributes(attributes).setAudioFormat(format)

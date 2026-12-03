@@ -15,6 +15,8 @@ internal sealed class SettingsStore(string? path, bool ephemeral)
     private readonly string _path = Path.GetFullPath(path ?? Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "settings.json"));
 
+    internal bool IsEphemeral => ephemeral;
+
     internal AudioSettings Load()
     {
         if (ephemeral || !File.Exists(_path))

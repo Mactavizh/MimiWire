@@ -78,7 +78,7 @@ public partial class App : Application
         if (exiting) return;
         exiting = true;
         var window = mainWindow;
-        window?.DestroyToTray();
+        try { window?.DestroyToTray(); } catch { }
         Task cleanup = window is not null && !window.PendingClipboardCleanup.IsCompleted
             ? window.PendingClipboardCleanup : pendingClipboardCleanup;
         try { await Session.DisposeAsync(); } catch { Environment.ExitCode = 1; }

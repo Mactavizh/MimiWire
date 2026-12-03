@@ -162,10 +162,12 @@ internal static partial class Program
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         string identityPath = Path.Combine(directory, "qr-identity.json");
         string settingsPath = Path.Combine(directory, "settings.json");
+        string pendingMutePath = Path.Combine(directory, "pending_pc_mute.json");
+        var muteBackend = new FakeEndpointMuteBackend(pendingMutePath);
         string locator = $"lan:127.0.0.1:{port}";
         var store = new IdentityStore(identityPath);
         await using var session = new MimiWireClientSession(identityPath, Path.Combine(directory, "qr-metrics.jsonl"),
-            silentSink: true, settingsPath);
+            silentSink: true, settingsPath, ephemeralIdentity: false, muteBackend, pendingMutePath);
 
         using var offer = JsonDocument.Parse(session.CreateLanQrOffer(["127.0.0.1"]));
         var json = offer.RootElement;
@@ -229,7 +231,10 @@ internal static partial class Program
             "successful QR offer is retired");
         Console.WriteLine("PASS mutual-auth QR v2, wrong-secret rejection and durable pin only after READY plus encrypted hello");
 
+        session.SetMutePcSpeakersWhenStreaming(true);
         await session.StartPcAudioAsync(syntheticTone: true, ct);
+        await WaitSnapshotAsync(session, s => s.PcSpeakerMutedByMimiWire, ct);
+        Check(muteBackend.IsMuted("speaker"), "Stream 2 alone mutes the default speakers");
         var pcStart = await ReadControlAsync(stream, codec, "stream_start", 2, ct);
         Equal("opus", Str(pcStart, "codec"), "Stream 2 starts with Opus");
         Equal(160, Int(pcStart, "bitrate_kbps"), "Stream 2 balanced bitrate");
@@ -249,7 +254,15 @@ internal static partial class Program
         var opus = new AudioStreamConfig("opus", 10, 160, 1, "audio", 1);
         await Send(opus.Control("stream_start", 1));
         await Send(opus.Control("stream_start", 3));
-        await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == opus && s.PhoneMicConfig == opus, ct);
+        await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == opus && s.PhoneMicConfig == opus &&
+            s.PcSourceMuteConflictsWithStream1 && !s.PcSpeakerMutedByMimiWire, ct);
+        Check(!muteBackend.IsMuted("speaker"), "starting Stream 1 restores the shared default speakers");
+        session.SetLocalMuted(true);
+        await WaitSnapshotAsync(session, s => !s.PcSourceMuteConflictsWithStream1 && s.PcSpeakerMutedByMimiWire, ct);
+        Check(muteBackend.IsMuted("speaker"), "muting Stream 1 lets Stream 2 mute its source");
+        session.SetLocalMuted(false);
+        await WaitSnapshotAsync(session, s => s.PcSourceMuteConflictsWithStream1 && !s.PcSpeakerMutedByMimiWire, ct);
+        Check(!muteBackend.IsMuted("speaker"), "unmuting Stream 1 restores the shared speakers again");
         await SendIncomingAudioAsync(udp, codec, client, opus, packets: 30, startSamples: 0, sendSync: true, ct);
         var live = await WaitSnapshotAsync(session, s => s is
         {
@@ -347,10 +360,18 @@ internal static partial class Program
         await WaitSnapshotAsync(session, s => s.PcSystem == StreamFlowState.Off, ct);
         await session.StartPcAudioAsync(syntheticTone: true, ct);
         await ReadControlAsync(stream, codec, "stream_start", 2, ct);
+        await WaitSnapshotAsync(session, s => s.PcSourceMuteConflictsWithStream1 && !s.PcSpeakerMutedByMimiWire, ct);
+        await session.StopPhoneMediaAsync();
+        await ReadControlAsync(stream, codec, "stream_stop", 1, ct);
+        await WaitSnapshotAsync(session, s => !s.PcSourceMuteConflictsWithStream1 && s.PcSpeakerMutedByMimiWire, ct);
+        Check(muteBackend.IsMuted("speaker"), "stopping Stream 1 restores source mute while Stream 2 continues");
         long stopStart = Stopwatch.GetTimestamp();
         await session.StopPcAudioAsync();
         await session.StopPcAudioAsync();
         Check(Stopwatch.GetElapsedTime(stopStart) < TimeSpan.FromMilliseconds(200), "idempotent Stream 2 stop budget");
+        Check(!session.GetSnapshot().PcSpeakerMutedByMimiWire && !muteBackend.IsMuted("speaker") && !File.Exists(pendingMutePath),
+            "stopping Stream 2 restores the speakers and clears the pending record");
+        Console.WriteLine("PASS Stream 1 and Stream 2 shared-endpoint conflict and mute lifecycle with fake speakers");
         var end = await ReadPcAudioAsync(udp, codec, client, f => (f.Header.Flags & 8) != 0, ct);
         Check((end.Header.Flags & 4) != 0 && end.Header.Seq > pcPcm.Header.Seq, "Stream 2 EOS is silent with fresh sequence");
         var stop = await ReadControlAsync(stream, codec, "stream_stop", 2, ct);

@@ -13,7 +13,18 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
     internal (float Left, float Right) Rms => (Volatile.Read(ref _rmsL), Volatile.Read(ref _rmsR));
     internal bool Active { set => Volatile.Write(ref _active, value ? 1 : 0); }
     internal bool Muted { set => Volatile.Write(ref _muted, value ? 1 : 0); }
-    internal float Gain { set => Volatile.Write(ref _gain, value); }
+    internal float Gain { get => Volatile.Read(ref _gain); set => Volatile.Write(ref _gain, value); }
+
+    internal static float SoftClip(float sample)
+    {
+        if (!float.IsFinite(sample))
+            return 0f;
+        float magnitude = MathF.Abs(sample);
+        if (magnitude <= 0.85f)
+            return sample;
+        float clipped = 0.85f + 0.15f * MathF.Tanh((magnitude - 0.85f) / 0.15f);
+        return Math.Clamp(MathF.CopySign(clipped, sample), -1f, 1f);
+    }
 
     internal void Fill(Span<float> pcm, ulong clock, ulong nowUs)
     {
@@ -23,7 +34,7 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
             ClearPeaks();
             return;
         }
-        float gain = Volatile.Read(ref _muted) == 0 ? Volatile.Read(ref _gain) : 0;
+        float gain = Volatile.Read(ref _muted) == 0 ? Gain : 0;
         float left = 0;
         float right = 0;
         double energyL = 0;
@@ -32,8 +43,8 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
         {
             energyL += pcm[i] * pcm[i];
             energyR += pcm[i + 1] * pcm[i + 1];
-            pcm[i] = Math.Clamp(pcm[i] * gain, -1, 1);
-            pcm[i + 1] = Math.Clamp(pcm[i + 1] * gain, -1, 1);
+            pcm[i] = SoftClip(pcm[i] * gain);
+            pcm[i + 1] = SoftClip(pcm[i + 1] * gain);
             left = Math.Max(left, Math.Abs(pcm[i]));
             right = Math.Max(right, Math.Abs(pcm[i + 1]));
         }

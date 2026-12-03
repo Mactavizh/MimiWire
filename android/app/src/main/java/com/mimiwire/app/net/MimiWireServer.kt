@@ -175,6 +175,8 @@ internal class MimiWireServer(
     private val onMicRequest: (Boolean, String, () -> Boolean) -> Unit,
     private val onPlaybackChanged: () -> Unit,
     private val isStreamMuted: (Int) -> Boolean = { false },
+    private val streamGain: (Int) -> Float = { 1f },
+    private val shouldIsolatePlayback: () -> Boolean = { false },
 ) : Closeable {
     private val guard = Any()
     private val closed = AtomicBoolean()
@@ -205,6 +207,7 @@ internal class MimiWireServer(
         private set
     private var lanStreaming = false
     private var rootCaptureActive = false
+    private var playbackIsolationRequested = false
 
     fun hasActiveOrClosingPlayback(): Boolean = synchronized(guard) {
         playbackEngine != null || playbackEngine4 != null || globalClosingPlaybacks.get() > 0
@@ -238,6 +241,45 @@ internal class MimiWireServer(
         2 -> playbackEngine
         4 -> playbackEngine4
         else -> null
+    }
+
+    fun setPlaybackIsolation(isolated: Boolean): Boolean {
+        val swapped = LinkedHashSet<PlaybackEngine>()
+        repeat(4) {
+            val engines = synchronized(guard) {
+                playbackIsolationRequested = isolated
+                listOfNotNull(playbackEngine, playbackEngine4)
+            }
+            for (engine in engines) {
+                if (engine in swapped && engine.isIsolated == isolated) continue
+                if (!engine.setIsolateFromMusicSync(isolated)) {
+                    if (isolated) {
+                        synchronized(guard) { playbackIsolationRequested = false }
+                        swapped.forEach { it.setIsolateFromMusicSync(false) }
+                    }
+                    return false
+                }
+                swapped.add(engine)
+            }
+            val settled = synchronized(guard) {
+                val current = listOfNotNull(playbackEngine, playbackEngine4)
+                current.all { it.isIsolated == isolated }
+            }
+            if (settled) return true
+        }
+        if (isolated) {
+            synchronized(guard) { playbackIsolationRequested = false }
+            swapped.forEach { it.setIsolateFromMusicSync(false) }
+        }
+        return false
+    }
+
+    fun setPlaybackGain(streamId: Int, gain: Float) {
+        synchronized(guard) { playbackEngine(streamId)?.linearGain = gain }
+    }
+
+    fun setPlaybackMuted(streamId: Int, muted: Boolean) {
+        synchronized(guard) { playbackEngine(streamId)?.muted = muted }
     }
 
     private fun setPlaybackEngine(streamId: Int, engine: PlaybackEngine?) {
@@ -939,7 +981,9 @@ internal class MimiWireServer(
             var engine: PlaybackEngine? = null
             try {
                 engine = PlaybackEngine(format, bluetooth = isBluetooth, streamId = streamId,
-                    initialMuted = isStreamMuted(streamId))
+                    initialMuted = isStreamMuted(streamId),
+                    initialGain = streamGain(streamId),
+                    initialIsolateFromMusic = playbackIsolationRequested || shouldIsolatePlayback())
                 engine.start()
                 setPlaybackEngine(streamId, engine)
                 setPlaybackState(streamId, "active")

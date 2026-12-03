@@ -15,6 +15,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
@@ -76,6 +78,9 @@ internal data class Dashboard(
     val meter: CaptureMeter? = null,
     val tone: Boolean = false,
     val mute: Boolean = false,
+    val sourceMutedActive: Boolean = false,
+    val sourceMuteHint: String? = null,
+    val hasLegacyVolumeRecord: Boolean = false,
     val excludeSelf: Boolean = true,
     val sas: SasChallenge? = null,
     val stats: LinkStats? = null,
@@ -84,10 +89,12 @@ internal data class Dashboard(
     val stream2Meter: CaptureMeter? = null,
     val stream2Stats: ReceiverStats? = null,
     val stream2Muted: Boolean = false,
+    val stream2Volume: Float = 1f,
     val stream4Flow: StreamFlow = StreamFlow.Off,
     val stream4Meter: CaptureMeter? = null,
     val stream4Stats: ReceiverStats? = null,
     val stream4Muted: Boolean = false,
+    val stream4Volume: Float = 1f,
     val stream4RecordingPath: String? = null,
     val micAuth: CaptureAuth = CaptureAuth.NotRequested,
     val micFlow: StreamFlow = StreamFlow.Off,
@@ -99,7 +106,9 @@ internal data class Dashboard(
 )
 
 internal object MimiWireRuntime {
-    private const val PENDING_RESTORE_VOLUME = "pending_restore_volume"
+    private const val PENDING_UNMUTE_MUSIC = "pending_unmute_music"
+    private const val LEGACY_PENDING_RESTORE_VOLUME = "pending_restore_volume"
+    private const val LEGACY_PENDING_RESTORE_ROUTE = "pending_restore_route"
     private val tokenGuard = Any()
     private val tokenRandom = SecureRandom()
     private val debugTokens = ArrayDeque<String>(16)
@@ -128,8 +137,12 @@ internal object MimiWireRuntime {
     }
 
     fun readPreferences(context: Context) {
-        if (!MimiWireService.isRunning()) reconcilePendingVolume(context)
-        state.update { it.copy(mute = prefs(context).getBoolean(Commands.MUTE_PHONE, false)) }
+        val settings = prefs(context)
+        state.update {
+            it.copy(mute = settings.getBoolean(Commands.MUTE_PHONE, false),
+                stream2Volume = sanitizeVolume(settings.getFloat(Commands.STREAM2_VOLUME, 1f)),
+                stream4Volume = sanitizeVolume(settings.getFloat(Commands.STREAM4_VOLUME, 1f)))
+        }
     }
 
     fun refreshLocalAddresses() {
@@ -137,24 +150,89 @@ internal object MimiWireRuntime {
         state.update { it.copy(address = addresses.firstOrNull()?.address ?: "127.0.0.1", addresses = addresses) }
     }
 
-    fun savePendingVolume(context: Context, volume: Int) {
-        prefs(context).edit().putInt(PENDING_RESTORE_VOLUME, volume).commit()
-    }
-
-    fun clearPendingVolume(context: Context) {
-        prefs(context).edit().remove(PENDING_RESTORE_VOLUME).commit()
-    }
-
-    fun reconcilePendingVolume(context: Context) {
+    fun volumeBackend(context: Context, onPlaybackIsolation: (Boolean) -> Boolean = { true }): VolumeBackend {
+        val audio = context.getSystemService(AudioManager::class.java)
         val preferences = prefs(context)
-        val pending = preferences.getInt(PENDING_RESTORE_VOLUME, -1)
-        if (pending < 0) return
-        val audioManager = context.getSystemService(AudioManager::class.java)
-        runCatching {
-            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, pending.coerceIn(0, max), 0)
+        return object : VolumeBackend {
+            override fun getMusicVolume(): Int = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            override fun getMusicMaxVolume(): Int = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            override fun isMusicMuted(): Boolean = audio.isStreamMute(AudioManager.STREAM_MUSIC)
+            override fun muteMusic() = audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+            override fun unmuteMusic() = audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            override fun restoreLegacyMusicVolume(index: Int) = audio.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+            override fun supportsIsolation(): Boolean =
+                runCatching { PlaybackEngine.supportsMusicMuteIsolation() }.getOrDefault(false)
+            override fun getIsolatedVolume(): Int =
+                runCatching { audio.getStreamVolume(PlaybackEngine.isolatedVolumeStream()) }.getOrDefault(-1)
+            override fun isIsolatedMuted(): Boolean =
+                runCatching { audio.isStreamMute(PlaybackEngine.isolatedVolumeStream()) }.getOrDefault(false)
+            override fun setPlaybackIsolation(isolated: Boolean): Boolean = onPlaybackIsolation(isolated)
+            override fun savePendingUnmute() {
+                check(preferences.edit().putBoolean(PENDING_UNMUTE_MUSIC, true).commit())
+            }
+            override fun clearPendingUnmute(): Boolean {
+                val removed = preferences.edit().remove(PENDING_UNMUTE_MUSIC).commit()
+                if (removed) return true
+                return preferences.edit().putBoolean(PENDING_UNMUTE_MUSIC, false).commit()
+            }
+            override fun hasPendingUnmute(): Boolean = preferences.getBoolean(PENDING_UNMUTE_MUSIC, false)
+            override fun getLegacyPendingVolume(): Int = preferences.getInt(LEGACY_PENDING_RESTORE_VOLUME, -1)
+            override fun clearLegacyPendingVolume(): Boolean {
+                val removed = preferences.edit()
+                    .remove(LEGACY_PENDING_RESTORE_VOLUME)
+                    .remove(LEGACY_PENDING_RESTORE_ROUTE)
+                    .commit()
+                if (removed) return true
+                return preferences.edit()
+                    .putInt(LEGACY_PENDING_RESTORE_VOLUME, -1)
+                    .remove(LEGACY_PENDING_RESTORE_ROUTE)
+                    .commit()
+            }
         }
-        preferences.edit().remove(PENDING_RESTORE_VOLUME).commit()
+    }
+
+    fun reconcilePendingVolumeIfNotMuted(context: Context) {
+        val service = MimiWireService.activeService
+        if (service != null) {
+            if (!service.isSourceMutedByApp()) service.reconcilePendingVolume()
+            return
+        }
+        val backend = volumeBackend(context)
+        if (!backend.hasPendingUnmute() && backend.getLegacyPendingVolume() < 0) {
+            state.update { it.copy(hasLegacyVolumeRecord = false) }
+            return
+        }
+        val coordinator = SourceMuteCoordinator(backend)
+        coordinator.reconcilePending()
+        state.update {
+            it.copy(sourceMuteHint = coordinator.lastHint, hasLegacyVolumeRecord = coordinator.hasLegacyPending)
+        }
+    }
+
+    fun confirmRestoreLegacyVolumeRecord(context: Context) {
+        val service = MimiWireService.activeService
+        if (service != null) {
+            service.confirmRestoreLegacyVolumeRecord()
+            return
+        }
+        val coordinator = SourceMuteCoordinator(volumeBackend(context))
+        coordinator.confirmRestoreLegacyPending()
+        state.update {
+            it.copy(sourceMuteHint = coordinator.lastHint, hasLegacyVolumeRecord = coordinator.hasLegacyPending)
+        }
+    }
+
+    fun dismissLegacyVolumeRecord(context: Context) {
+        val service = MimiWireService.activeService
+        if (service != null) {
+            service.dismissLegacyVolumeRecord()
+            return
+        }
+        val coordinator = SourceMuteCoordinator(volumeBackend(context))
+        coordinator.dismissLegacyPending()
+        state.update {
+            it.copy(sourceMuteHint = coordinator.lastHint, hasLegacyVolumeRecord = coordinator.hasLegacyPending)
+        }
     }
 
     fun setMute(context: Context, enabled: Boolean) {
@@ -164,11 +242,45 @@ internal object MimiWireRuntime {
 
     fun setStream2Muted(enabled: Boolean) {
         state.update { it.copy(stream2Muted = enabled) }
+        MimiWireService.activeService?.setPlaybackMuted(2, enabled)
     }
 
     fun setStream4Muted(enabled: Boolean) {
         state.update { it.copy(stream4Muted = enabled) }
+        MimiWireService.activeService?.setPlaybackMuted(4, enabled)
     }
+
+    fun setStream2VolumeLive(gain: Float) {
+        val volume = sanitizeVolume(gain)
+        state.update { it.copy(stream2Volume = volume) }
+        MimiWireService.activeService?.setPlaybackGain(2, volume)
+    }
+
+    fun persistStream2Volume(context: Context) {
+        prefs(context).edit().putFloat(Commands.STREAM2_VOLUME, state.value.stream2Volume).apply()
+    }
+
+    fun setStream2Volume(context: Context, gain: Float) {
+        setStream2VolumeLive(gain)
+        persistStream2Volume(context)
+    }
+
+    fun setStream4VolumeLive(gain: Float) {
+        val volume = sanitizeVolume(gain)
+        state.update { it.copy(stream4Volume = volume) }
+        MimiWireService.activeService?.setPlaybackGain(4, volume)
+    }
+
+    fun persistStream4Volume(context: Context) {
+        prefs(context).edit().putFloat(Commands.STREAM4_VOLUME, state.value.stream4Volume).apply()
+    }
+
+    fun setStream4Volume(context: Context, gain: Float) {
+        setStream4VolumeLive(gain)
+        persistStream4Volume(context)
+    }
+
+    private fun sanitizeVolume(gain: Float) = if (gain.isFinite()) gain.coerceIn(0f, 2f) else 1f
 
     fun error(message: String) { state.update { it.copy(message = message) } }
 }
@@ -178,12 +290,29 @@ class MimiWireService : Service() {
     private val state = MimiWireRuntime.state
     private val tone = ToneGenerator()
     private val identity by lazy { FileIdentityStore(filesDir.toPath()) }
-    private val audio by lazy { getSystemService(AudioManager::class.java) }
     private val wifi by lazy { applicationContext.getSystemService(WifiManager::class.java) }
     private var wifiLock: WifiManager.WifiLock? = null
     private var discoveryLock: WifiManager.MulticastLock? = null
     private var telemetry: JsonlTelemetryWriter? = null
-    private var server: MimiWireServer? = null
+    @Volatile private var server: MimiWireServer? = null
+    @Volatile private var playbackIsolated = false
+    private val audioManager by lazy { getSystemService(AudioManager::class.java) }
+    private var audioDeviceCallbackRegistered = false
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = onRouteChanged()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = onRouteChanged()
+        private fun onRouteChanged() {
+            if (!destroyed && !muteCoordinator.isMuted) reconcilePendingVolume()
+        }
+    }
+    private val sourceVolumeBackend by lazy {
+        MimiWireRuntime.volumeBackend(this) { isolated ->
+            val ok = server?.setPlaybackIsolation(isolated) ?: true
+            playbackIsolated = isolated && ok
+            ok
+        }
+    }
+    private val muteCoordinator by lazy { SourceMuteCoordinator(sourceVolumeBackend) }
     private var source: MediaProjectionAudioSource? = null
     private var engine: CaptureEngine? = null
     private var micEngine: CaptureEngine? = null
@@ -208,7 +337,6 @@ class MimiWireService : Service() {
     private var request: String? = null
     private var nextGeneration = 0L
     private var captureMute = false
-    private var savedVolume: Int? = null
     private var foreground = false
     private var foregroundTypes = 0
     private var ticks = 0
@@ -257,8 +385,8 @@ class MimiWireService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        MimiWireRuntime.reconcilePendingVolume(this)
-        running = true
+        activeService = this
+        MimiWireRuntime.reconcilePendingVolumeIfNotMuted(this)
         pendingRequestId = null
         MimiWireRuntime.readPreferences(this)
         telemetry = getExternalFilesDir(null)?.let(::JsonlTelemetryWriter)
@@ -269,6 +397,10 @@ class MimiWireService : Service() {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(btStateReceiver, filter, RECEIVER_EXPORTED)
             else @Suppress("DEPRECATION") registerReceiver(btStateReceiver, filter)
             btReceiverRegistered = true
+        }
+        runCatching {
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, main)
+            audioDeviceCallbackRegistered = true
         }
         probeRootAvailability(force = false)
         getExternalFilesDir(Environment.DIRECTORY_MUSIC)?.let { musicDir ->
@@ -349,6 +481,12 @@ class MimiWireService : Service() {
                     }
                 }
                 Commands.MIC_STOP -> stopMicCapture()
+                Commands.STREAM2_VOLUME -> if (BuildConfig.DEBUG && intent.hasExtra(Commands.VOLUME)) {
+                    MimiWireRuntime.setStream2Volume(this, intent.getFloatExtra(Commands.VOLUME, 1f))
+                }
+                Commands.STREAM4_VOLUME -> if (BuildConfig.DEBUG && intent.hasExtra(Commands.VOLUME)) {
+                    MimiWireRuntime.setStream4Volume(this, intent.getFloatExtra(Commands.VOLUME, 1f))
+                }
                 Commands.STREAM2_STOP -> server?.sendStreamStop(2, "user_stop")
                 Commands.STREAM4_STOP -> {
                     stopStream4Recording()
@@ -383,7 +521,7 @@ class MimiWireService : Service() {
                     if (foreground) refreshForeground()
                 }
                 Commands.TOGGLE_MUTE -> {
-                    MimiWireRuntime.setMute(this, if (engine == null) !state.value.mute else !captureMute)
+                    MimiWireRuntime.setMute(this, if (engine == null) !state.value.mute else !isSourceMutedByApp())
                     applyMuteSetting()
                 }
                 Commands.SETTINGS_CHANGED -> applyMuteSetting()
@@ -452,6 +590,13 @@ class MimiWireService : Service() {
             isStreamMuted = { id ->
                 val snap = state.value
                 if (id == 4) snap.stream4Muted else snap.stream2Muted
+            },
+            streamGain = { id ->
+                val snap = state.value
+                if (id == 4) snap.stream4Volume else snap.stream2Volume
+            },
+            shouldIsolatePlayback = {
+                playbackIsolated || (muteCoordinator.isMuted && sourceVolumeBackend.supportsIsolation())
             })
         listener.start()
         server = listener
@@ -781,12 +926,12 @@ class MimiWireService : Service() {
             }
         }
         val guarded = listener.hasActiveOrClosingPlayback()
-        if (activeChanged || guarded != playbackWasGuarded) applyVolume(engine != null && captureMute)
+        if ((activeChanged || guarded != playbackWasGuarded) && engine != null && state.value.flow != StreamFlow.Starting) {
+            applyVolume(captureMute)
+        }
         playbackWasGuarded = guarded
 
         val before = state.value
-        playback?.muted = before.stream2Muted
-        monitor?.muted = before.stream4Muted
         val state2 = listener.playbackState
         val state4 = listener.playbackState4
         val flow2 = playbackFlow(playback, state2, playbackError2)
@@ -819,28 +964,44 @@ class MimiWireService : Service() {
     }
 
     private fun applyVolume(mute: Boolean) {
-        val shouldMute = mute && !MimiWireRuntime.stream2Active
-        try {
-            if (shouldMute && savedVolume == null) {
-                val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-                MimiWireRuntime.savePendingVolume(this, current)
-                try {
-                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-                    savedVolume = current
-                } catch (error: SecurityException) {
-                    MimiWireRuntime.clearPendingVolume(this)
-                    throw error
-                }
-            } else if (!shouldMute) {
-                val previous = savedVolume ?: return
-                val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                audio.setStreamVolume(AudioManager.STREAM_MUSIC, previous.coerceIn(0, max), 0)
-                savedVolume = null
-                MimiWireRuntime.clearPendingVolume(this)
-            }
-        } catch (_: SecurityException) {
-            MimiWireRuntime.error("Android 未允许调整媒体音量")
+        muteCoordinator.apply(mute, server?.hasActiveOrClosingPlayback() ?: false)
+        publishSourceMute()
+    }
+
+    fun isSourceMutedByApp(): Boolean = muteCoordinator.isMuted
+
+    internal fun reconcilePendingVolume() {
+        muteCoordinator.reconcilePending()
+        publishSourceMute()
+        updateNotification()
+    }
+
+    internal fun confirmRestoreLegacyVolumeRecord() {
+        muteCoordinator.confirmRestoreLegacyPending()
+        publishSourceMute()
+    }
+
+    internal fun dismissLegacyVolumeRecord() {
+        muteCoordinator.dismissLegacyPending()
+        publishSourceMute()
+    }
+
+    private fun publishSourceMute() {
+        state.update {
+            it.copy(
+                sourceMutedActive = muteCoordinator.isMuted,
+                sourceMuteHint = muteCoordinator.lastHint,
+                hasLegacyVolumeRecord = muteCoordinator.hasLegacyPending,
+            )
         }
+    }
+
+    internal fun setPlaybackGain(streamId: Int, gain: Float) {
+        server?.setPlaybackGain(streamId, gain)
+    }
+
+    internal fun setPlaybackMuted(streamId: Int, muted: Boolean) {
+        server?.setPlaybackMuted(streamId, muted)
     }
 
     private fun linkChanged(link: LinkInfo) {
@@ -947,7 +1108,7 @@ class MimiWireService : Service() {
         val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_mimiwire).setContentTitle("MimiWire").setContentText(detail)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, if (savedVolume != null) "取消静音" else "静音",
+            .addAction(Notification.Action.Builder(null, if (muteCoordinator.isMuted) "取消静音" else "静音",
                 notificationAction(1, Commands.TOGGLE_MUTE)).build())
             .addAction(Notification.Action.Builder(null, "停止", notificationAction(2, Commands.STOP_SERVER)).build())
         if (dashboard.stream2Meter != null) {
@@ -966,17 +1127,21 @@ class MimiWireService : Service() {
 
     override fun onDestroy() {
         destroyed = true
-        running = false
+        activeService = null
         pendingRequestId = null
         main.removeCallbacks(poll)
         if (btReceiverRegistered) {
             btReceiverRegistered = false
             runCatching { unregisterReceiver(btStateReceiver) }
         }
+        if (audioDeviceCallbackRegistered) {
+            audioDeviceCallbackRegistered = false
+            runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        }
         stopCapture(shuttingDown = true)
         stopMicCapture(refresh = false)
         stopStream4Recording()
-        applyVolume(false)
+        if (muteCoordinator.isMuted) applyVolume(false)
         runCatching { tone.close() }
         state.value.sas?.resolve(false)
         runCatching { server?.close() }
@@ -988,7 +1153,8 @@ class MimiWireService : Service() {
         telemetry?.close()
         stopForeground(STOP_FOREGROUND_REMOVE)
         state.update { Dashboard(address = it.address, addresses = it.addresses,
-            mute = it.mute, excludeSelf = it.excludeSelf, message = it.message) }
+            mute = it.mute, excludeSelf = it.excludeSelf, message = it.message, sourceMuteHint = it.sourceMuteHint,
+            stream2Volume = it.stream2Volume, stream4Volume = it.stream4Volume) }
         requestTileUpdate()
         super.onDestroy()
     }
@@ -996,11 +1162,11 @@ class MimiWireService : Service() {
     companion object {
         private const val CHANNEL = "mimiwire_share"
         private const val NOTIFICATION = 49160
-        @Volatile private var running = false
+        @Volatile internal var activeService: MimiWireService? = null
+            private set
         @Volatile private var pendingRequestId: String? = null
 
-        internal fun isRunning(): Boolean = running
-        internal fun hasPendingRequest(id: String): Boolean = running && pendingRequestId == id
+        internal fun hasPendingRequest(id: String): Boolean = activeService != null && pendingRequestId == id
 
         internal fun dispatch(context: Context, action: String, extras: Bundle? = null): Boolean {
             if (action == Commands.ARM_QR) {
@@ -1024,6 +1190,7 @@ class MimiWireService : Service() {
             }
             val launches = action in setOf(Commands.START_SERVER, Commands.QR_LISTEN, Commands.TONE_START,
                 Commands.CAPTURE_WAITING, Commands.CAPTURE_START, Commands.ROOT_CAPTURE_START, Commands.MIC_START)
+            val running = activeService != null
             if (!running && action == Commands.FORGET_PEERS) {
                 MimiWireRuntime.qr.clear()
                 runCatching { FileIdentityStore(context.filesDir.toPath()).forgetPeers() }

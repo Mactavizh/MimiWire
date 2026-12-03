@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using MimiWire.Core.Audio;
 using MimiWire.Core.Native;
@@ -34,6 +36,11 @@ public sealed partial class MainWindow : Window
         AutoStart.IsOn = StartupManager.IsEnabled();
         MinimizeToTray.IsOn = app.MinimizeToTray; MinimizeToTray.IsEnabled = app.TrayAvailable;
         var snapshot = session.GetSnapshot(); Mute.IsOn = snapshot.LocalMuted; MicMute.IsOn = snapshot.MicMuted;
+        LocalVolume.Value = Math.Clamp(Math.Round(snapshot.LocalVolume * 100), 0, 200);
+        LocalVolume.Header = $"手机媒体音量：{(int)Math.Round(LocalVolume.Value)}%";
+        MicVolume.Value = Math.Clamp(Math.Round(snapshot.MicVolume * 100), 0, 200);
+        MicVolume.Header = $"手机麦克风音量：{(int)Math.Round(MicVolume.Value)}%";
+        MutePcSpeakers.IsOn = snapshot.MutePcSpeakersWhenStreaming;
         AbiStatus.Text = "核心库 ABI：接收器已初始化";
         AppWindow.Closing += Window_Closing; Closed += Window_Closed;
         Nav.SelectedItem = Nav.MenuItems[0];
@@ -60,6 +67,7 @@ public sealed partial class MainWindow : Window
     private void PrepareClose()
     {
         if (closing) return;
+        try { session.PersistAudioLevels(); } catch (Exception ex) { Message.Text = "保存音频设置失败：" + ex.Message; }
         closing = true; timer.Stop(); timer.Tick -= Timer_Tick; Root.Loaded -= Root_Loaded;
         app.SelectedEndpointId = selectedEndpointId; app.SelectedMicEndpointId = selectedMicId;
         app.SelectedTransportIndex = Transport.SelectedIndex; app.LanHost = Host.Text; app.LanPort = Port.Text;
@@ -207,6 +215,31 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { Message.Text = ex.Message; }
     }
     private void Mute_Toggled(object sender, RoutedEventArgs e) { if (ready) session.SetLocalMuted(Mute.IsOn); }
+    private void LocalVolume_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!ready) return;
+        LocalVolume.Header = $"手机媒体音量：{(int)Math.Round(LocalVolume.Value)}%";
+        session.SetLocalVolume((float)(LocalVolume.Value / 100.0), persist: false);
+    }
+    private void MicVolume_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!ready) return;
+        MicVolume.Header = $"手机麦克风音量：{(int)Math.Round(MicVolume.Value)}%";
+        session.SetMicVolume((float)(MicVolume.Value / 100.0), persist: false);
+    }
+    private void AudioVolume_PointerCaptureLost(object sender, PointerRoutedEventArgs e) { if (ready) TryPersistLevels(); }
+    private void AudioVolume_LostFocus(object sender, RoutedEventArgs e) { if (ready) TryPersistLevels(); }
+    private void TryPersistLevels()
+    {
+        try { session.PersistAudioLevels(); }
+        catch (Exception ex) { Message.Text = "保存音量设置失败：" + ex.Message; }
+    }
+    private void MutePcSpeakers_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (!ready) return;
+        try { session.SetMutePcSpeakersWhenStreaming(MutePcSpeakers.IsOn); }
+        catch (Exception ex) { Message.Text = "保存扬声器静音设置失败：" + ex.Message; }
+    }
     private void OpenLogs_Click(object sender, RoutedEventArgs e) { try { Directory.CreateDirectory(Logs); Process.Start(new ProcessStartInfo("explorer.exe", Logs) { UseShellExecute = true }); } catch (Exception ex) { Message.Text = ex.Message; } }
 }
 

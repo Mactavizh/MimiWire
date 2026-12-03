@@ -23,6 +23,9 @@ internal static partial class Program
             CheckStream(vectors, keys, frames);
             CheckOpus(vectors.GetProperty("opus_interop"));
             CheckRenderAllocation();
+            CheckSoftClipAndGain();
+            await CheckAudioSettingsAndSessionLevelsAsync();
+            await CheckSpeakerMuteControllerAsync();
             CheckRndisDetection();
             CheckRndisPresets();
             await CheckRndisPairingAndTelemetryAsync();

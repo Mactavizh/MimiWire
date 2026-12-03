@@ -102,6 +102,8 @@ class MainActivity : ComponentActivity() {
                         MimiWireRuntime.setMute(this, enabled)
                         send(Commands.SETTINGS_CHANGED)
                     },
+                    onRestoreLegacyVolume = { MimiWireRuntime.confirmRestoreLegacyVolumeRecord(this) },
+                    onDismissLegacyVolume = { MimiWireRuntime.dismissLegacyVolumeRecord(this) },
                     onTone = { enabled ->
                         send(if (enabled) Commands.TONE_START else Commands.TONE_STOP)
                         if (enabled) askForNotifications()
@@ -116,8 +118,12 @@ class MainActivity : ComponentActivity() {
                         else { pendingMic = processing; micStartPermission.launch(Manifest.permission.RECORD_AUDIO) }
                     },
                     onStream2Mute = MimiWireRuntime::setStream2Muted,
+                    onStream2Volume = MimiWireRuntime::setStream2VolumeLive,
+                    onStream2VolumeFinished = { MimiWireRuntime.persistStream2Volume(this) },
                     onStream2Stop = { send(Commands.STREAM2_STOP) },
                     onStream4Mute = MimiWireRuntime::setStream4Muted,
+                    onStream4Volume = MimiWireRuntime::setStream4VolumeLive,
+                    onStream4VolumeFinished = { MimiWireRuntime.persistStream4Volume(this) },
                     onStream4Stop = { send(Commands.STREAM4_STOP) },
                     onStream4Record = { enabled -> send(if (enabled) Commands.STREAM4_RECORD_START else Commands.STREAM4_RECORD_STOP) },
                     onPreset = { id, config -> send(Commands.CONFIG_PROPOSE, bundleOf(
@@ -138,6 +144,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPostResume() {
         super.onPostResume()
+        MimiWireRuntime.reconcilePendingVolumeIfNotMuted(this)
         MimiWireRuntime.refreshLocalAddresses()
         // The private alias is required because external apps can launch MainActivity itself.
         if (intent.`package` == packageName && intent.component == ComponentName(packageName, TILE_START_COMPONENT) &&

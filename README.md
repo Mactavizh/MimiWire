@@ -16,4 +16,5 @@
 - [x] **Phase 3 (v0.3)**：日常可用版（WinUI 3 托盘销毁主窗口省内存、默认设备自动跟随、Android 快捷设置磁贴与多网卡 IP 展示、USB RNDIS 检测与路由劫持预警、断线重连加固、便携免安装 ZIP + R8 签名 APK 打包与 GPT-6.2-Astra 4 轮审查签发 GO，详见 [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md)）。
 - [x] **Phase 4 (v0.4)**：蓝牙 RFCOMM 抗卡顿引擎（Win32 `AF_BTH` ⇄ Android `BluetoothServerSocket`，60 ms 过期弃帧 + `140–240 ms` 缓冲）+ Root `REMOTE_SUBMIX` 私有管道专业捕获模式与 GPT-6.2-Astra 5 轮审查签发 GO（测试报告仅保留在本地）。
 - [x] **Phase 5 (v1.0.0)**：电脑物理麦克风 → 手机实时监听/WAV 本地内录（Stream 4）、先探后切快速通道切换、实时抖动/水位曲线与脱敏诊断导出、Windows 开机自启静默入托盘与 GPT-6.2-Astra 终版审查签发 GO（详见 [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md)）。
-- [ ] **Post-Phase 5 改进清单**：双向静音源设备声音、接收端应用内独立音量调节与双端消费级 UI/UX 全面重构（已归档至 [docs/POST_PHASE5_BACKLOG.md](docs/POST_PHASE5_BACKLOG.md)）。
+- [x] **v1.1.0**：双端源端静音修复（Android 17 路由无关 `ADJUST_MUTE`/`ADJUST_UNMUTE` + `USAGE_ASSISTANT` 双向隔离、Windows 11 `IAudioEndpointVolume` 崩溃安全扬声器静音与双向冲突护栏）+ 双端接收端 `0%–200%` 独立音量滑块与软限幅，经 GPT-6.2-Astra 多轮审查签发 GO（详见 [docs/V1_1_REPORT.md](docs/V1_1_REPORT.md)）。
+- [ ] **v2.0 规划**：双端消费级 UI/UX 全面重构（详见 [docs/POST_PHASE5_BACKLOG.md](docs/POST_PHASE5_BACKLOG.md)）。

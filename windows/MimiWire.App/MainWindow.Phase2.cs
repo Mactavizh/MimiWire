@@ -155,7 +155,20 @@ public sealed partial class MainWindow
         PcButton.IsEnabled = pcOn ? linkLive : s.LinkState == LinkState.Connected;
         MicButton.Content = micOn ? "停止手机麦克风" : "启用手机麦克风";
         MicButton.IsEnabled = micOn ? linkLive : (s.LinkState == LinkState.Connected && selectedMicId is not null && s.MicOutputEndpointState == OutputEndpointState.Ready);
-        PcStatus.Text = $"状态：{s.PcSystem} · 配置：{s.PcAudioConfig}";
+        PcStatus.Text = $"状态：{s.PcSystem} · 配置：{s.PcAudioConfig}" +
+            (s.PcSpeakerRestorePending ? " · 电脑扬声器恢复待重试" : s.PcSpeakerMutedByMimiWire ? " · 已静音电脑扬声器" : "");
+        if (s.PcSpeakerRestorePending)
+        {
+            PcSourceMuteWarning.Title = "电脑扬声器取消静音待重试";
+            PcSourceMuteWarning.Message = "目标扬声器当前暂不可用，待设备恢复或重新连接后将自动取消静音。";
+            PcSourceMuteWarning.IsOpen = true;
+        }
+        else
+        {
+            PcSourceMuteWarning.Title = "已暂停静音电脑扬声器";
+            PcSourceMuteWarning.Message = "当前手机媒体 (Stream 1) 正共用此默认扬声器；如需双向同时静音电脑原声，请将 Stream 1 输出切换至耳机或独立声卡。";
+            PcSourceMuteWarning.IsOpen = s.PcSourceMuteConflictsWithStream1;
+        }
         MicStatus.Text = $"状态：{s.PhoneMic} · 手机授权：{s.PeerMicAuthState} · 输出：{s.MicOutputEndpointState} · 配置：{s.PhoneMicConfig}";
         MediaConfig.Text = $"Stream 1 配置：{s.PhoneMediaConfig}";
         SettingsTransport.Text = $"当前传输：{(s.TransportKind == TransportKind.UsbRndis ? "USB RNDIS" : s.TransportKind == TransportKind.BtRfcomm ? "蓝牙 RFCOMM" : s.TransportKind?.ToString() ?? "未连接")}";

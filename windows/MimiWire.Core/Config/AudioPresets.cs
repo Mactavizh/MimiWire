@@ -21,6 +21,9 @@ public sealed record AudioSettings
     public string ActivePreset { get; init; } = "balanced";
     public IReadOnlyDictionary<string, AudioPreset> Presets => AudioPresets.All;
     public CustomAudioProfile Custom { get; init; } = new();
+    public float PhoneMediaVolume { get; init; } = 1.0f;
+    public float PhoneMicVolume { get; init; } = 1.0f;
+    public bool MutePcSpeakersWhenStreaming { get; init; } = false;
 }
 
 public sealed record AudioStreamConfig(string Codec, int FrameMs, int BitrateKbps, int RedDepth, string Mode,
@@ -121,6 +124,9 @@ public static class AudioPresets
         if (settings.Version != 1 || settings.ActivePreset is null ||
             settings.ActivePreset != "custom" && !All.ContainsKey(settings.ActivePreset))
             throw new ArgumentException("Unknown settings version or preset.", nameof(settings));
+        if (!float.IsFinite(settings.PhoneMediaVolume) || settings.PhoneMediaVolume is < 0f or > 2f ||
+            !float.IsFinite(settings.PhoneMicVolume) || settings.PhoneMicVolume is < 0f or > 2f)
+            throw new ArgumentException("Receiver volumes must be between 0 and 2.", nameof(settings));
         if (settings.Custom is not { } custom || custom.Codec is not ("opus" or "pcm16") ||
             custom.OpusApp is not ("audio" or "restricted_lowdelay") || custom.FrameMs is not (5 or 10 or 20) ||
             custom.BitrateKbps is < 32 or > 510 || custom.RedDepthUdp is < 0 or > 2 ||

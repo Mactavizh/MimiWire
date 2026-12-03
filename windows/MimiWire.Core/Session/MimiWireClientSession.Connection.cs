@@ -178,7 +178,7 @@ public sealed partial class MimiWireClientSession
             connection.SendJson(new
             {
                 v = 1, op = "hello", device_id = deviceId, device_name = Environment.MachineName, platform = "win11",
-                app_ver = "1.0.0", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
+                app_ver = "1.1.0", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
             });
             await AwaitPhaseAsync(connection.Hello.Task, io, dsp, setup.Token).ConfigureAwait(false);
             if (udp)
@@ -222,7 +222,7 @@ public sealed partial class MimiWireClientSession
         }
         finally
         {
-            Task stopSenders;
+            Task stopSenders, reconciliation;
             lock (_sync)
             {
                 if (ReferenceEquals(_activeConnection, connection))
@@ -235,10 +235,12 @@ public sealed partial class MimiWireClientSession
                     StopIncoming(connection.Mic, _micPump);
                 }
                 Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null });
+                reconciliation = ReconcilePcSpeakerMute();
             }
             await work.CancelAsync().ConfigureAwait(false);
             await Task.WhenAll(background).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await stopSenders.ConfigureAwait(false);
+            await reconciliation.ConfigureAwait(false);
             try
             {
                 if (connection is not null)
@@ -560,7 +562,10 @@ public sealed partial class MimiWireClientSession
         if (mic)
             _micPump.Active = _micSelection is null;
         else
+        {
             _pump.Active = true;
+            _ = ReconcilePcSpeakerMute();
+        }
         Publish(s => mic ? s with
         {
             PhoneMic = StreamFlowState.Starting, PhoneMicConfig = config, PeerMicAuthState = PeerCaptureAuthState.Granted
@@ -643,13 +648,16 @@ public sealed partial class MimiWireClientSession
             StatusMessage = "Selected audio output is unavailable" });
     }
 
-    private static void StopIncoming(IncomingAudio incoming, AudioOutputPump pump)
+    private void StopIncoming(IncomingAudio incoming, AudioOutputPump pump)
     {
+        bool receiving = incoming.Receiving;
         incoming.Receiving = false;
         incoming.Config = null;
         incoming.PendingPresetProposal = null;
         pump.Active = false;
         pump.ClearPeaks();
+        if (receiving && ReferenceEquals(pump, _pump))
+            _ = ReconcilePcSpeakerMute();
     }
 
     private static bool TryReadConfig(JsonElement json, TransportKind transport, out AudioStreamConfig config)

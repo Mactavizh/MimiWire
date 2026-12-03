@@ -70,6 +70,25 @@ internal unsafe partial interface IMMNotificationClient
 }
 
 [GeneratedComInterface]
+[Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
+internal partial interface IAudioEndpointVolume
+{
+    [PreserveSig] int RegisterControlChangeNotify(nint notify);
+    [PreserveSig] int UnregisterControlChangeNotify(nint notify);
+    [PreserveSig] int GetChannelCount(out uint count);
+    [PreserveSig] int SetMasterVolumeLevel(float decibels, nint eventContext);
+    [PreserveSig] int SetMasterVolumeLevelScalar(float level, nint eventContext);
+    [PreserveSig] int GetMasterVolumeLevel(out float decibels);
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+    [PreserveSig] int SetChannelVolumeLevel(uint channel, float decibels, nint eventContext);
+    [PreserveSig] int SetChannelVolumeLevelScalar(uint channel, float level, nint eventContext);
+    [PreserveSig] int GetChannelVolumeLevel(uint channel, out float decibels);
+    [PreserveSig] int GetChannelVolumeLevelScalar(uint channel, out float level);
+    [PreserveSig] int SetMute(int muted, nint eventContext);
+    [PreserveSig] int GetMute(out int muted);
+}
+
+[GeneratedComInterface]
 [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
 internal partial interface IPropertyStore
 {
