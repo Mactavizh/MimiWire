@@ -78,6 +78,12 @@ Enable listening on the phone, then use QR pairing or choose a device in MimiWir
 For the phone microphone, install VB-Cable in Settings and select CABLE Output in your call or recording app.
 "@
 Set-Content -LiteralPath (Join-Path $StageDir "README.txt") -Value $ReadmePortable -Encoding UTF8
+foreach ($noticeFile in @("LICENSE", "THIRD_PARTY_NOTICES.txt")) {
+    $srcNotice = Join-Path $RepoRoot $noticeFile
+    if (Test-Path -LiteralPath $srcNotice -PathType Leaf) {
+        Copy-Item -LiteralPath $srcNotice -Destination (Join-Path $StageDir $noticeFile) -Force
+    }
+}
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($StageDir, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)

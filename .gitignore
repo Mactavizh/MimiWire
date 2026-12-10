@@ -56,6 +56,9 @@ spikes/**/*.json
 /docs/PHASE1_MVP_REPORT.md
 /docs/PHASE2_REPORT.md
 /docs/PHASE4_REPORT.md
+/docs/reports/PHASE1_MVP_REPORT.md
+/docs/reports/PHASE2_REPORT.md
+/docs/reports/PHASE4_REPORT.md
 /spikes/bt_s3_win/s3_report_bidir.json
 /spikes/win_s2_s4/s2_report.json
 /spikes/win_s2_s4/REPORT.md
