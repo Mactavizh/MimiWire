@@ -1,6 +1,12 @@
 package com.mimiwire.app
 
 import com.mimiwire.app.audio.softClip
+import com.mimiwire.app.net.PlaybackArbitration
+import com.mimiwire.app.net.PlaybackReleases
+import com.mimiwire.app.service.CaptureIntents
+import com.mimiwire.app.service.CaptureMode
+import com.mimiwire.app.service.Dashboard
+import com.mimiwire.app.service.RootStatus
 import com.mimiwire.app.service.SourceMuteCoordinator
 import com.mimiwire.app.service.VolumeBackend
 import org.junit.Assert.assertEquals
@@ -11,6 +17,90 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SourceMuteAndVolumeTest {
+    @Test
+    fun rootStartAndSettingChangesNeverMuteMusicAndReleaseStandardMute() {
+        val volume = FakeVolumeBackend()
+        val mute = SourceMuteCoordinator(volume)
+        fun apply(mode: CaptureMode, enabled: Boolean) = mute.applyForCapture(mode, enabled, playbackActive = false)
+
+        apply(CaptureMode.RootSubmix, true)
+        apply(CaptureMode.RootSubmix, false)
+        apply(CaptureMode.RootSubmix, true)
+        assertFalse(volume.events.contains("mute"))
+        assertFalse(volume.streamMuted)
+
+        apply(CaptureMode.Media, true)
+        assertTrue(volume.streamMuted)
+        apply(CaptureMode.RootSubmix, true)
+        assertFalse(volume.streamMuted)
+        assertEquals(listOf("mute", "unmute"), volume.events.filter { it == "mute" || it == "unmute" })
+
+        apply(CaptureMode.Media, true)
+        assertTrue(volume.streamMuted)
+    }
+
+    @Test
+    fun pcStopWhileRootIsPausedCancelsConsentAndNeverRestartsCaptureOrMute() {
+        var now = 1_000L
+        val playback = PlaybackArbitration<String>(7) { now }
+        val intents = CaptureIntents()
+        val releases = PlaybackReleases { now }
+        val volume = FakeVolumeBackend()
+        val mute = SourceMuteCoordinator(volume)
+        var captureStarts = 0
+        var capturing = false
+        fun startRoot() {
+            captureStarts++
+            capturing = true
+            mute.applyForCapture(CaptureMode.RootSubmix, wantMute = true, playbackActive = false)
+        }
+        fun checkRecovery() {
+            if (intents.rootRecoverySession(playback.captureSession, true, RootStatus.GRANTED) != null &&
+                playback.recoveryDue(active = false, releases.snapshot())) startRoot()
+        }
+
+        val oldSession = playback.captureSession
+        intents.start(oldSession)
+        startRoot()
+        assertFalse(volume.streamMuted)
+        playback.enqueue(2, "S2")
+        capturing = false
+        mute.apply(wantMute = false, playbackActive = true)
+        playback.rootRecoveryArmed = true
+        intents.armRootRecovery()
+        val request = checkNotNull(intents.requestConsent())
+        assertEquals(listOf(2 to "S2"), playback.takePending(oldSession.generation, rootCaptureActive = false))
+        playback.update(active = true)
+
+        releases.begin()
+        playback.update(active = false)
+        playback.stopS1()
+        assertEquals(oldSession, intents.stopForPeer(playback.captureSession))
+        playback.stopS1()
+        val session = playback.captureSession
+        assertNull(intents.stopForPeer(session)) // Idempotent S1 stop.
+        assertNull(intents.accept(request.requestId, session))
+        now += 500
+        releases.complete()
+        now += 3_001
+        assertFalse(playback.rootRecoveryArmed)
+        assertFalse(playback.recoveryDue(active = false, releases.snapshot()))
+        checkRecovery()
+
+        assertEquals(1, captureStarts)
+        assertFalse(capturing)
+        assertFalse(mute.isMuted)
+        assertFalse(volume.streamMuted)
+        assertEquals(0, volume.events.count { it == "mute" })
+        assertNull(intents.current)
+        assertNull(intents.request)
+        assertNull(intents.rootRecoverySession(session, true, RootStatus.GRANTED))
+        assertNull(intents.rootRecoverySession(oldSession, true, RootStatus.GRANTED))
+        val fresh = intents.start(session)
+        assertNull(intents.stopForPeer(session))
+        assertEquals(fresh, intents.current)
+    }
+
     @Test
     fun softClipPreservesSamplesThroughTheKneeBitForBit() {
         for (sample in listOf(-0.85f, -0.5f, -0f, 0f, Float.MIN_VALUE, 0.5f, 0.85f)) {
@@ -327,6 +417,78 @@ class SourceMuteAndVolumeTest {
         assertFalse(coordinator.hasLegacyPending)
     }
 
+    @Test
+    fun ordinaryIsolationHintCannotOverwriteFailedRestoreOrLegacyRecord() {
+        val backend = FakeVolumeBackend()
+        val muted = SourceMuteCoordinator(backend)
+        muted.apply(wantMute = true, playbackActive = false)
+        assertTrue(muted.sourceMuteActive)
+
+        backend.aliasesMusic = true
+        backend.denyWrites = true
+        backend.legacyPending = 5
+        muted.apply(wantMute = true, playbackActive = true)
+        val afterRollback = muted.dashboard(Dashboard())
+        assertFalse(afterRollback.sourceMuteActive)
+        assertTrue(afterRollback.sourceMuteRestorePending)
+        assertFalse(afterRollback.sourceMuteCleanupPending)
+        assertTrue(afterRollback.sourceMuteInfoHint.orEmpty().contains("联动"))
+        assertTrue(afterRollback.hasLegacyVolumeRecord)
+        assertEquals(5, afterRollback.legacyRestoreVolume)
+
+        val restoredDashboard = SourceMuteCoordinator(backend).dashboard(Dashboard())
+        assertTrue(restoredDashboard.sourceMuteRestorePending)
+        assertEquals(5, restoredDashboard.legacyRestoreVolume)
+        assertFalse(muted.confirmRestoreLegacyPending())
+        val failedLegacy = muted.dashboard(Dashboard())
+        assertNotNull(failedLegacy.legacyActionError)
+        assertTrue(failedLegacy.hasLegacyVolumeRecord)
+        assertTrue(failedLegacy.sourceMuteRestorePending)
+    }
+
+    @Test
+    fun failedCleanupStaysSeparateAfterRecreateAndDoesNotUnmuteLaterUserMute() {
+        val backend = FakeVolumeBackend()
+        val coordinator = SourceMuteCoordinator(backend)
+        coordinator.apply(wantMute = true, playbackActive = false)
+        backend.failClear = true
+        coordinator.apply(wantMute = false, playbackActive = false)
+        assertFalse(backend.streamMuted)
+        assertFalse(coordinator.sourceMuteRestorePending)
+        assertTrue(coordinator.sourceMuteCleanupPending)
+        backend.streamMuted = true
+        val recreated = SourceMuteCoordinator(backend)
+        assertFalse(recreated.sourceMuteRestorePending)
+        assertTrue(recreated.sourceMuteCleanupPending)
+        backend.failClear = false
+        recreated.reconcilePending()
+        assertTrue(backend.streamMuted)
+        assertFalse(recreated.sourceMuteCleanupPending)
+    }
+
+    @Test
+    fun zeroIsolatedVolumeDoesNotTakeSourceMuteOwnership() {
+        val backend = FakeVolumeBackend().apply { assistantVolume = 0 }
+        val coordinator = SourceMuteCoordinator(backend)
+        coordinator.apply(wantMute = true, playbackActive = true)
+        assertFalse(backend.streamMuted)
+        assertFalse(coordinator.sourceMuteActive)
+        assertFalse(coordinator.sourceMuteRestorePending)
+        assertTrue(coordinator.sourceMuteInfoHint.orEmpty().contains("音量为 0"))
+    }
+
+    @Test
+    fun legacyZeroVolumeIsKeptForAnExplicitLegacyAction() {
+        val backend = FakeVolumeBackend().apply { legacyPending = 0 }
+        val coordinator = SourceMuteCoordinator(backend)
+        coordinator.reconcilePending()
+        assertTrue(coordinator.hasLegacyPending)
+        assertEquals(0, coordinator.legacyRestoreVolume)
+        assertTrue(coordinator.confirmRestoreLegacyPending())
+        assertEquals(0, backend.music)
+        assertFalse(coordinator.hasLegacyPending)
+    }
+
     private class FakeVolumeBackend : VolumeBackend {
         val events = mutableListOf<String>()
         val musicByRoute = mutableMapOf("speaker" to 4)
@@ -336,6 +498,7 @@ class SourceMuteAndVolumeTest {
             set(value) { musicByRoute[activeRoute] = value }
         var streamMuted = false
         var pendingUnmute = false
+        private var cleanupOnly = false
         var legacyPending = -1
         var isolated = false
         var assistantVolume = 5
@@ -382,14 +545,18 @@ class SourceMuteAndVolumeTest {
         override fun savePendingUnmute() {
             events.add("save")
             pendingUnmute = true
+            cleanupOnly = false
         }
         override fun clearPendingUnmute(): Boolean {
             events.add("clear")
             if (failClear) return false
             pendingUnmute = false
+            cleanupOnly = false
             return true
         }
         override fun hasPendingUnmute(): Boolean = pendingUnmute
+        override fun isUnmuteCleanupOnly(): Boolean = cleanupOnly
+        override fun markUnmuteCleanupOnly() { cleanupOnly = true }
         override fun getLegacyPendingVolume(): Int = legacyPending
         override fun clearLegacyPendingVolume(): Boolean {
             if (failClear) return false

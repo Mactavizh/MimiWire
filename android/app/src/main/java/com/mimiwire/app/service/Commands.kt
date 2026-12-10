@@ -4,6 +4,7 @@ internal object Commands {
     const val ACTION_CMD = "com.mimiwire.app.ACTION_CMD"
     const val ACTION = "action"
     const val START_SERVER = "start_server"
+    const val ALLOW_ONE_SAS = "allow_one_sas"
     const val STOP_SERVER = "stop_server"
     const val CAPTURE_START = "capture_start"
     const val ROOT_CAPTURE_START = "root_capture_start"
@@ -25,8 +26,6 @@ internal object Commands {
     const val STREAM4_RECORD_START = "stream4_record_start"
     const val STREAM4_RECORD_STOP = "stream4_record_stop"
     const val CONFIG_PROPOSE = "config_propose"
-    const val CAPTURE_WAITING = "capture_waiting"
-    const val CAPTURE_CANCELLED = "capture_cancelled"
     const val PROJECTION_GRANTED = "projection_granted"
     const val TOGGLE_MUTE = "toggle_mute"
     const val SETTINGS_CHANGED = "settings_changed"
@@ -43,7 +42,9 @@ internal object Commands {
     const val RESULT = "projection_result"
     const val GRANT = "projection_grant"
     const val DEBUG_TOKEN = "debug_token"
-    val adb = setOf(START_SERVER, STOP_SERVER, CAPTURE_START, ROOT_CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP,
+    val adb = setOf(START_SERVER, ALLOW_ONE_SAS, STOP_SERVER, CAPTURE_START, ROOT_CAPTURE_START, CAPTURE_STOP, TONE_START, TONE_STOP,
         AUTO_SAS, ARM_QR, MIC_START, MIC_STOP, STREAM2_STOP, STREAM4_STOP, STREAM2_VOLUME, STREAM4_VOLUME,
         STREAM4_RECORD_START, STREAM4_RECORD_STOP)
+
+    fun opensSasWindow(action: String) = action == ALLOW_ONE_SAS
 }

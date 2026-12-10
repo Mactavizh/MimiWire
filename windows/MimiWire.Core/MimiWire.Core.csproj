@@ -13,5 +13,6 @@
     <Content Include="../../core/build/win-x64/mimiwire_core.dll" Link="mimiwire_core.dll"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="MimiWire.Core.Tests" />
+    <InternalsVisibleTo Include="MimiWire.App" />
   </ItemGroup>
 </Project>

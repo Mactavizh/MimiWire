@@ -131,8 +131,9 @@ public sealed partial class MimiWireClientSession
         TaskCompletionSource ready, Action onConnected, CancellationToken ct)
     {
         using var work = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var setup = CancellationTokenSource.CreateLinkedTokenSource(ct, qr?.Invalidated ?? CancellationToken.None);
-        setup.CancelAfter(TimeSpan.FromSeconds(65));
+        var setupTimeout = TimeSpan.FromSeconds(65);
+        using var timeout = new CancellationTokenSource(setupTimeout, _setupTimeProvider);
+        using var setup = CancellationTokenSource.CreateLinkedTokenSource(ct, qr?.Invalidated ?? CancellationToken.None, timeout.Token);
         MediaTransport? transport = null;
         Connection? connection = null;
         var background = new List<Task>();
@@ -155,7 +156,7 @@ public sealed partial class MimiWireClientSession
             using var identity = key;
             string? pin = _identity.PinFor(target.Locator);
             if (resuming && pin is null)
-                throw new PairingException("The saved pairing was revoked.");
+                throw new PairingException("The saved pairing was revoked.", PairingFailure.InvalidPairing);
             PairingMode mode = qr is not null ? PairingMode.Qr : pin is not null ? PairingMode.PairedResume : PairingMode.Sas;
             transport = await target.Open(setup.Token).ConfigureAwait(false);
             Publish(s => s with
@@ -166,8 +167,10 @@ public sealed partial class MimiWireClientSession
             });
             var handshake = await HandshakeClient.ConnectAsync(transport.Stream, identity,
                 udp ? TransportMode.LanSplitUdp : TransportMode.StreamMultiplex,
-                mode, pin, qr?.Secret ?? Array.Empty<byte>(), (code, token) => ConfirmAsync(code, autoAcceptSas, token),
+                mode, pin, qr?.Secret ?? Array.Empty<byte>(), (code, token) => ConfirmAsync(code, autoAcceptSas, timeout, token),
                 setup.Token).ConfigureAwait(false);
+            if (mode == PairingMode.Sas)
+                timeout.CancelAfter(setupTimeout);
             connection = new Connection(transport, handshake, target.Kind);
             transport.OpenDatagram(handshake.ServerUdpPort);
             Task io = transport.Run(connection.OnWireAsync);
@@ -178,7 +181,7 @@ public sealed partial class MimiWireClientSession
             connection.SendJson(new
             {
                 v = 1, op = "hello", device_id = deviceId, device_name = Environment.MachineName, platform = "win11",
-                app_ver = "1.1.0", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
+                app_ver = "2.0.0", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
             });
             await AwaitPhaseAsync(connection.Hello.Task, io, dsp, setup.Token).ConfigureAwait(false);
             if (udp)
@@ -187,15 +190,17 @@ public sealed partial class MimiWireClientSession
             lock (_sync)
             {
                 setup.Token.ThrowIfCancellationRequested();
+                timeout.CancelAfter(Timeout.InfiniteTimeSpan);
                 if (qr is not null && !IsQrCurrent(qr.Offer))
-                    throw new PairingException("The PC QR offer expired or was replaced.");
+                    throw new PairingException("The PC QR offer expired or was replaced.", PairingFailure.QrExpired);
                 var receiverConfig = AudioPresets.Receiver(_audioSettings, target.Kind);
                 if (_receiver.UpdateConfig(receiverConfig) != MwStatus.Ok ||
                     _micReceiver.UpdateConfig(receiverConfig) != MwStatus.Ok)
                     throw new InvalidOperationException("The audio receiver rejected this profile.");
                 _receiver.Reset();
                 _micReceiver.Reset();
-                _identity.Pin(target.Locator, connection.Fingerprint);
+                var name = _identity.Pin(target.Locator, connection.Fingerprint, phone.DeviceName, target.Kind);
+                phone = phone with { DeviceName = name ?? "" };
                 if (qr is not null)
                     ClearQrOffer();
                 _activeConnection = connection;
@@ -214,7 +219,7 @@ public sealed partial class MimiWireClientSession
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && qr?.Invalidated.IsCancellationRequested == true)
         {
-            throw new PairingException("The PC QR offer expired, was cancelled or was replaced.");
+            throw new PairingException("The PC QR offer expired, was cancelled or was replaced.", PairingFailure.QrExpired);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && setup.IsCancellationRequested)
         {
@@ -234,7 +239,8 @@ public sealed partial class MimiWireClientSession
                     connection.Mic.Requested = false;
                     StopIncoming(connection.Mic, _micPump);
                 }
-                Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null });
+                Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null, PhoneMicProcessing = null,
+                    S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired, S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired });
                 reconciliation = ReconcilePcSpeakerMute();
             }
             await work.CancelAsync().ConfigureAwait(false);
@@ -418,19 +424,31 @@ public sealed partial class MimiWireClientSession
         {
             string? id = ReadString(json, "device_id");
             string? name = ReadString(json, "device_name");
-            if (op != "hello" || string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name) ||
+            if (op != "hello" || string.IsNullOrWhiteSpace(id) || name is null ||
                 ReadString(json, "platform") != "android" || ReadString(json, "app_ver") is null ||
                 !json.TryGetProperty("capabilities", out var caps) || caps.ValueKind != JsonValueKind.Array)
                 throw new PairingException("The first encrypted stream control message must be a valid phone hello.");
             connection.Hello.TrySetResult(new ConnectedDevice(id, name, connection.Fingerprint));
             return;
         }
+        int streamId = ReadInt(json, "stream_id");
         if (op == "error")
         {
+            if (streamId is 1 or 3 && ReadString(json, "code") == "unsupported_config")
+            {
+                bool isMic = streamId == 3;
+                var receiverStream = isMic ? connection.Mic : connection.Media;
+                if (receiverStream.SentPresetProposal is not null)
+                {
+                    receiverStream.SentPresetProposal = null;
+                    PublishConfirmation(isMic, receiverStream.PendingPresetProposal is null
+                        ? RemoteConfigConfirmation.Rejected : RemoteConfigConfirmation.Pending);
+                    TrySendPresetProposal(connection, isMic, receiverStream);
+                }
+            }
             Publish(s => s with { StatusMessage = ReadString(json, "message") ?? "Phone reported an error" });
             return;
         }
-        int streamId = ReadInt(json, "stream_id");
         if (streamId is 2 or 4)
         {
             bool pcMic = streamId == 4;
@@ -450,16 +468,12 @@ public sealed partial class MimiWireClientSession
         bool mic = streamId == 3;
         var incoming = mic ? connection.Mic : connection.Media;
         var pump = mic ? _micPump : _pump;
-        if (mic && !incoming.Requested)
+        if (mic && incoming.OutputBlocked)
         {
-            if (op == "stream_start")
-            {
-                string reason = !MicReady() ? "endpoint_lost" : "user_stop";
-                if (!connection.TrySendJson(new { v = 1, op = "stream_stop", stream_id = 3, reason }))
-                    _connection?.Cancel();
-                if (reason == "endpoint_lost")
-                    Publish(s => s with { PhoneMic = StreamFlowState.ErrorActionRequired, PhoneMicConfig = null });
-            }
+            // Android acknowledges a PC stop with a terminal state. Starts queued before it belong to the old stream.
+            if (op == "stream_state" && ReadString(json, "state") == "stopped" ||
+                op == "stream_stop" && ReadString(json, "reason") is not ("auth_revoked" or "lock_screen"))
+                incoming.OutputBlocked = false;
             return;
         }
         switch (op)
@@ -481,6 +495,13 @@ public sealed partial class MimiWireClientSession
                     incoming.Config = acknowledged;
                     Publish(s => mic ? s with { PhoneMicConfig = acknowledged } :
                         s with { PhoneMediaConfig = acknowledged, ConfigEpoch = acknowledged.ConfigEpoch });
+                    if (incoming.SentPresetProposal is { } sent && (sent with { ConfigEpoch = acknowledged.ConfigEpoch }) == acknowledged)
+                    {
+                        incoming.SentPresetProposal = null;
+                        PublishConfirmation(mic, incoming.PendingPresetProposal is null
+                            ? RemoteConfigConfirmation.Confirmed : RemoteConfigConfirmation.Pending);
+                        TrySendPresetProposal(connection, mic, incoming);
+                    }
                 }
                 break;
             case "stream_state":
@@ -494,8 +515,11 @@ public sealed partial class MimiWireClientSession
                 {
                     StopIncoming(incoming, pump);
                     incoming.Requested = false;
-                    Publish(s => mic ? s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null } :
-                        s with { PhoneMedia = StreamFlowState.Off, PhoneMediaConfig = null,
+                    Publish(s => mic ? s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMicProcessing = null,
+                        S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired } :
+                        s with { PhoneMedia = s.S1EndpointLost is { FellBackToSystemDefault: false } &&
+                            s.PhoneMedia == StreamFlowState.ErrorActionRequired ? s.PhoneMedia : StreamFlowState.Off,
+                            PhoneMediaConfig = null, S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired,
                             StatusMessage = reason ?? "Phone stopped media" });
                 }
                 break;
@@ -514,20 +538,25 @@ public sealed partial class MimiWireClientSession
                 {
                     PeerMicAuthState = detail == "mic_permission_denied_permanent" ?
                         PeerCaptureAuthState.DeniedPermanent : PeerCaptureAuthState.NotGranted,
-                    PhoneMic = StreamFlowState.WaitingAuth, PhoneMicConfig = null
+                    PhoneMic = StreamFlowState.WaitingAuth, PhoneMicConfig = null,
+                    S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired
                 } : s with
                 {
                     PeerCaptureState = detail == "projection_stopped" ||
                         s.PeerCaptureState == PeerCaptureAuthState.RevokedBySystem ? PeerCaptureAuthState.RevokedBySystem :
                         PeerCaptureAuthState.AwaitingUserConsent, PhoneMedia = StreamFlowState.WaitingAuth,
-                    PhoneMediaConfig = null, StatusMessage = "等待手机重新授权（手机可能已锁屏或停止共享）"
+                    PhoneMediaConfig = null, StatusMessage = "等待手机重新授权（手机可能已锁屏或停止共享）",
+                    S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired
                 });
                 break;
             case "stopped":
                 StopIncoming(incoming, pump);
                 incoming.Requested = false;
-                Publish(s => mic ? s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null } :
-                    s with { PhoneMedia = StreamFlowState.Off, PhoneMediaConfig = null,
+                Publish(s => mic ? s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMicProcessing = null,
+                    S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired } :
+                    s with { PhoneMedia = s.S1EndpointLost is { FellBackToSystemDefault: false } &&
+                        s.PhoneMedia == StreamFlowState.ErrorActionRequired ? s.PhoneMedia : StreamFlowState.Off,
+                        PhoneMediaConfig = null, S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired,
                         PeerCaptureState = PeerCaptureAuthState.NotRequested,
                         StatusMessage = detail ?? "Phone stopped media" });
                 break;
@@ -550,8 +579,7 @@ public sealed partial class MimiWireClientSession
         incoming.LastAudibleUs = now;
         incoming.OutputBlocked = false;
         incoming.Receiving = true;
-        if (mic ? _micSelection is null && !MicReady() :
-            Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing)
+        if (mic ? !MicReady() : S1OutputUnavailable())
         {
             if (mic)
                 BlockMic(connection);
@@ -560,7 +588,7 @@ public sealed partial class MimiWireClientSession
             return;
         }
         if (mic)
-            _micPump.Active = _micSelection is null;
+            _micPump.Active = true;
         else
         {
             _pump.Active = true;
@@ -568,24 +596,21 @@ public sealed partial class MimiWireClientSession
         }
         Publish(s => mic ? s with
         {
-            PhoneMic = StreamFlowState.Starting, PhoneMicConfig = config, PeerMicAuthState = PeerCaptureAuthState.Granted
+            PhoneMic = StreamFlowState.Starting, PhoneMicConfig = config, PeerMicAuthState = PeerCaptureAuthState.Granted,
+            S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired
         } : s with
         {
             PhoneMedia = StreamFlowState.Starting, PhoneMediaConfig = config, ConfigEpoch = config.ConfigEpoch,
+            S1EndpointLost = s.S1EndpointLost is { FellBackToSystemDefault: true } ? s.S1EndpointLost : null,
+            S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired,
             PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent
                 ? s.PeerCaptureState : PeerCaptureAuthState.Authorized, StatusMessage = "Starting phone media"
         });
         incoming.PendingPresetProposal = null;
-        try
-        {
-            var desired = AudioPresets.ResolveForTransport(_audioSettings, connection.Kind);
-            if ((desired with { ConfigEpoch = config.ConfigEpoch }) != config)
-            {
-                if (!connection.TrySendJson(desired.Control("config_propose", mic ? 3 : 1)))
-                    incoming.PendingPresetProposal = desired;
-            }
-        }
-        catch (ArgumentException) { }
+        incoming.SentPresetProposal = null;
+        var desired = AudioPresets.ResolveForTransport(_audioSettings, connection.Kind);
+        if ((desired with { ConfigEpoch = config.ConfigEpoch }) != config)
+            QueuePresetProposal(connection, mic, desired);
     }
 
     private void PushAudio(Connection connection, Inbound inbound)
@@ -604,25 +629,24 @@ public sealed partial class MimiWireClientSession
     {
         if (connection.Media.Receiving)
         {
-            if (connection.Media.PendingPresetProposal is { } mediaPending &&
-                connection.TrySendJson(mediaPending.Control("config_propose", 1)))
-                connection.Media.PendingPresetProposal = null;
-            if (Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing)
+            TrySendPresetProposal(connection, mic: false, connection.Media);
+            if (S1OutputUnavailable())
                 BlockOutput(connection);
             else
                 ProcessReceiver(connection.Media, _receiver, _pump, mic: false, now);
         }
-        if (connection.Mic.Requested && _micSelection is null)
+        if ((connection.Mic.Requested || connection.Mic.Receiving) && _micSelection is null)
         {
-            if (connection.Mic.Receiving && connection.Mic.PendingPresetProposal is { } micPending &&
-                connection.TrySendJson(micPending.Control("config_propose", 3)))
-                connection.Mic.PendingPresetProposal = null;
+            TrySendPresetProposal(connection, mic: true, connection.Mic);
             if (!MicReady())
                 BlockMic(connection);
             else if (connection.Mic.Receiving)
                 ProcessReceiver(connection.Mic, _micReceiver, _micPump, mic: true, now);
         }
     }
+
+    private bool S1OutputUnavailable() => _s1Selection is not { IsCompleted: false } &&
+        Volatile.Read(ref _endpoint).State == OutputEndpointState.EndpointMissing;
 
     private void ProcessReceiver(IncomingAudio incoming, CoreReceiver receiver, AudioOutputPump pump, bool mic, ulong now)
     {
@@ -642,9 +666,11 @@ public sealed partial class MimiWireClientSession
         if (!connection.Media.OutputBlocked)
         {
             connection.Media.OutputBlocked = true;
-            connection.SendJson(new { v = 1, op = "stream_stop", stream_id = 1, reason = "endpoint_lost" });
+            if (!connection.TrySendJson(new { v = 1, op = "stream_stop", stream_id = 1, reason = "endpoint_lost" }))
+                _connection?.Cancel();
         }
         Publish(s => s with { PhoneMedia = StreamFlowState.ErrorActionRequired, PhoneMediaConfig = null,
+            S1EndpointLost = Volatile.Read(ref _endpoint).S1Loss, S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired,
             StatusMessage = "Selected audio output is unavailable" });
     }
 
@@ -654,11 +680,35 @@ public sealed partial class MimiWireClientSession
         incoming.Receiving = false;
         incoming.Config = null;
         incoming.PendingPresetProposal = null;
+        incoming.SentPresetProposal = null;
         pump.Active = false;
         pump.ClearPeaks();
         if (receiving && ReferenceEquals(pump, _pump))
             _ = ReconcilePcSpeakerMute();
     }
+
+    private void QueuePresetProposal(Connection connection, bool mic, AudioStreamConfig desired)
+    {
+        var incoming = mic ? connection.Mic : connection.Media;
+        if (!incoming.Receiving)
+            return;
+        incoming.PendingPresetProposal = incoming.SentPresetProposal == desired ? null : desired;
+        PublishConfirmation(mic, RemoteConfigConfirmation.Pending);
+        TrySendPresetProposal(connection, mic, incoming);
+    }
+
+    private static void TrySendPresetProposal(Connection connection, bool mic, IncomingAudio incoming)
+    {
+        if (incoming.SentPresetProposal is null && incoming.PendingPresetProposal is { } pending &&
+            connection.TrySendJson(pending.Control("config_propose", mic ? 3 : 1)))
+        {
+            incoming.SentPresetProposal = pending;
+            incoming.PendingPresetProposal = null;
+        }
+    }
+
+    private void PublishConfirmation(bool mic, RemoteConfigConfirmation confirmation) =>
+        Publish(s => mic ? s with { S3ConfigConfirmation = confirmation } : s with { S1ConfigConfirmation = confirmation });
 
     private static bool TryReadConfig(JsonElement json, TransportKind transport, out AudioStreamConfig config)
     {

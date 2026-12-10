@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\scripts\env.ps1')
 
-$zig = 'E:\DevTools\zig\zig.exe'
+$zig = (Get-Command zig.exe -CommandType Application -ErrorAction Stop).Source
 $output = Join-Path $PSScriptRoot 'build\win-x64'
 $opus = Join-Path $PSScriptRoot 'third_party\opus'
 $speex = Join-Path $PSScriptRoot 'third_party\speexdsp'
@@ -10,7 +10,7 @@ $include = Join-Path $PSScriptRoot 'include'
 $common = @('-target', 'x86_64-windows-gnu', '-O3', '-std=c11')
 [IO.Directory]::CreateDirectory($output) | Out-Null
 
-# Keep build writes on E: even when the shared E:\DevCache is unavailable in a workspace sandbox.
+# Keep native build scratch files with the other native outputs.
 $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $output 'zig-global-cache'
 $env:ZIG_LOCAL_CACHE_DIR = Join-Path $output 'zig-local-cache'
 $env:TEMP = Join-Path $output 'tmp'

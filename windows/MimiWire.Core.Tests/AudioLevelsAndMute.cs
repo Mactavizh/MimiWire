@@ -217,9 +217,26 @@ internal static partial class Program
                 retry.SetDesiredMuted(false);
                 Check(retry.IsMutedByController && retry.IsRestorePending && File.Exists(path),
                     "failed live restoration stays visibly muted and pending");
+                Equal(PcSpeakerRestorePendingReason.UnmuteFailed, retry.RestorePendingReason, "failed unmute has its own reason");
                 backend.FailUnmute = false;
             }
             Check(!backend.IsMuted("speaker") && !File.Exists(path), "disposal retries failed restoration");
+
+            backend = new FakeEndpointMuteBackend(path);
+            using (var cleanup = new PcSpeakerMuteController(backend, path))
+            {
+                cleanup.SetDesiredMuted(true);
+                using (var blockCleanup = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    cleanup.SetDesiredMuted(false);
+                    Check(!backend.IsMuted("speaker") && !cleanup.IsMutedByController,
+                        "journal cleanup failure does not imply the speaker is still muted");
+                    Equal(PcSpeakerRestorePendingReason.JournalCleanupFailed, cleanup.RestorePendingReason,
+                        "locked journal reports cleanup pending after successful unmute");
+                }
+                cleanup.SetDesiredMuted(false);
+                Equal(PcSpeakerRestorePendingReason.None, cleanup.RestorePendingReason, "journal cleanup retry clears only recovered work");
+            }
 
             // P0 #1: Failed startup recovery retains journal and retries on device arrival.
             File.WriteAllText(path, """{"endpoint_id":"usb_dac"}""");
@@ -285,6 +302,7 @@ internal static partial class Program
             {
                 Check(unreadable.IsRestorePending && !unreadable.IsMutedByController,
                     "unreadable startup journal stays restore-pending");
+                Equal(PcSpeakerRestorePendingReason.JournalCleanupFailed, unreadable.RestorePendingReason, "journal failure has its own reason");
                 unreadable.SetDesiredMuted(true);
                 Check(!unreadable.IsMutedByController && !backend.IsMuted("speaker") && backend.IsMuted("old_dac"),
                     "unreadable journal refuses to overwrite or mute a new endpoint");

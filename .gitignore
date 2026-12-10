@@ -39,7 +39,8 @@ android/captures/
 *.keystore
 
 # Spike / temp outputs
-dist/
+/dist/
+/UI/
 smoke_result.json
 smoke_tray_result.json
 spikes/**/bin/

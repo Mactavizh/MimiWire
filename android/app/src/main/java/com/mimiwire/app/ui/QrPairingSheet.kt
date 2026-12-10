@@ -1,62 +1,77 @@
 package com.mimiwire.app.ui
 
-import android.Manifest
 import android.annotation.SuppressLint
-import android.content.pm.PackageManager
+import android.content.Context
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Size
 import android.view.Surface
 import android.view.TextureView
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.google.zxing.*
 import com.google.zxing.common.HybridBinarizer
+import com.mimiwire.app.ui.screens.HealthItem
+import com.mimiwire.app.ui.theme.cardShape
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun QrPairingSheet(onDismiss: () -> Unit, onQr: (String) -> Boolean) {
-    val context = LocalContext.current
-    var cameraMode by remember { mutableStateOf(true) }
-    var granted by remember { mutableStateOf(context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
+internal fun QrPairingSheet(onDismiss: () -> Unit, onQr: (String) -> Boolean, onRead: () -> Unit, cameraPermission: HealthItem) {
+    var cameraMode by rememberSaveable { mutableStateOf(true) }
     var text by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var accepted by remember { mutableStateOf(false) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
+    val started = isStarted()
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     fun accept(value: String) {
         if (accepted) return
         if (onQr(value)) {
             accepted = true
-            message = "已接收电脑配对码，请在电脑端点击「二维码连接」（2 分钟有效）"
-        } else message = "配对码无效或已过期，请检查 JSON 或重新生成二维码。"
+            text = ""
+            onRead()
+        } else message = "无法读取配对码，请在电脑上重新生成。"
     }
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("二维码配对", style = MaterialTheme.typography.titleLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = cameraMode, onClick = { cameraMode = true }, label = { Text("相机扫码") })
-                FilterChip(selected = !cameraMode, onClick = { cameraMode = false }, label = { Text("手动粘贴 JSON") })
-            }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("扫码配对", style = MaterialTheme.typography.titleLarge)
             if (cameraMode && !accepted) {
-                if (granted) CameraPreview(onResult = { accept(it) }, onError = { message = it })
-                else Button(onClick = { permission.launch(Manifest.permission.CAMERA) }) { Text("授予相机权限") }
+                Text("扫描电脑上的配对二维码")
+                if (cameraPermission.ok) {
+                    if (started) CameraPreview(onResult = { accept(it) }, onError = { message = it })
+                } else Button(onClick = cameraPermission.action) { Text(cameraPermission.actionLabel) }
+                TextButton(onClick = { cameraMode = false; message = null }) { Text("无法扫码？粘贴配对码") }
             } else if (!cameraMode && !accepted) {
-                OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("电脑端二维码 JSON") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
-                Button(onClick = { accept(text.trim()) }, enabled = text.isNotBlank()) { Text("接受配对二维码") }
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it; message = null }, label = { Text("电脑上的配对码") },
+                    modifier = Modifier.fillMaxWidth(), maxLines = 3, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                )
+                Button(onClick = { accept(text.trim()) }, enabled = text.isNotBlank()) { Text("确认配对码") }
+                TextButton(onClick = { cameraMode = true; text = ""; message = null }) { Text("返回扫码") }
             }
-            message?.let { Text(it, color = if (accepted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
+            message?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }
@@ -104,7 +119,7 @@ private fun CameraPreview(onResult: (String) -> Unit, onError: (String) -> Unit)
                     thread.quitSafely()
                 }
             }
-            fun start(texture: SurfaceTexture) {
+            fun start(view: QrTextureView, texture: SurfaceTexture) {
                 if (closed.get()) return
                 val gen = surfaceGen.incrementAndGet()
                 handler.post {
@@ -120,18 +135,25 @@ private fun CameraPreview(onResult: (String) -> Unit, onError: (String) -> Unit)
                         val id = cameras.firstOrNull {
                             manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
                         } ?: cameras.first()
-                        val sizes = manager.getCameraCharacteristics(id)
-                            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                            ?.getOutputSizes(ImageFormat.YUV_420_888)
-                        if (sizes.isNullOrEmpty()) {
+                        val characteristics = manager.getCameraCharacteristics(id)
+                        val streams = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                        val scanSizes = streams?.getOutputSizes(ImageFormat.YUV_420_888)
+                        val previewSizes = streams?.getOutputSizes(SurfaceTexture::class.java)
+                        if (scanSizes.isNullOrEmpty() || previewSizes.isNullOrEmpty()) {
                             main.post { if (!closed.get() && surfaceGen.get() == gen) error("相机不支持预览流，请使用粘贴方式") }
                             return@post
                         }
-                        val size = sizes.filter { it.width <= 1280 && it.height <= 720 }
-                            .maxByOrNull { it.width * it.height } ?: sizes.first()
-                        texture.setDefaultBufferSize(size.width, size.height)
+                        val scanSize = preferredQrSize(scanSizes)
+                        val previewSize = if (scanSize in previewSizes) scanSize else preferredQrSize(previewSizes)
+                        val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                        texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+                        main.post {
+                            if (!closed.get() && surfaceGen.get() == gen && view.surfaceTexture === texture) {
+                                view.configure(previewSize, sensorOrientation)
+                            }
+                        }
                         val surface = Surface(texture); preview = surface
-                        val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
+                        val imageReader = ImageReader.newInstance(scanSize.width, scanSize.height, ImageFormat.YUV_420_888, 2)
                         reader = imageReader
                         imageReader.setOnImageAvailableListener({ source ->
                             val image = try { source.acquireLatestImage() } catch (_: Exception) { null }
@@ -213,14 +235,77 @@ private fun CameraPreview(onResult: (String) -> Unit, onError: (String) -> Unit)
         }
     }
     DisposableEffect(scanner) { onDispose { scanner.close() } }
-    AndroidView(modifier = Modifier.fillMaxWidth().height(260.dp), factory = { ctx ->
-        TextureView(ctx).apply {
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) { scanner.start(surface) }
-                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { scanner.stopPreview(); return true }
-                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+    Box(Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(cardShape())) {
+        AndroidView(modifier = Modifier.matchParentSize(), factory = { ctx ->
+            QrTextureView(ctx).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                        scanner.start(this@apply, surface)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                        updatePreviewTransform(force = true)
+                    }
+
+                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                        scanner.stopPreview()
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                        updatePreviewTransform()
+                    }
+                }
+            }
+        })
+        val guideColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = .86f)
+        Canvas(Modifier.matchParentSize()) {
+            val halfSide = size.minDimension * .33f
+            val arm = 18.dp.toPx()
+            val stroke = 2.dp.toPx()
+            for (x in listOf(-1, 1)) for (y in listOf(-1, 1)) {
+                val corner = center + Offset(x * halfSide, y * halfSide)
+                drawLine(guideColor, corner, corner - Offset(x * arm, 0f), stroke, StrokeCap.Round)
+                drawLine(guideColor, corner, corner - Offset(0f, y * arm), stroke, StrokeCap.Round)
             }
         }
-    })
+    }
+}
+
+private fun preferredQrSize(sizes: Array<Size>): Size =
+    sizes.filter { it.width <= 1280 && it.height <= 720 }
+        .maxByOrNull { it.width * it.height } ?: sizes.minBy { it.width * it.height }
+
+private class QrTextureView(context: Context) : TextureView(context) {
+    private var previewSize: Size? = null
+    private var sensorOrientation = 0
+    private var previousRotation = -1
+
+    fun configure(size: Size, orientation: Int) {
+        previewSize = size
+        sensorOrientation = orientation
+        updatePreviewTransform(force = true)
+    }
+
+    fun updatePreviewTransform(force: Boolean = false) {
+        val stream = previewSize ?: return
+        val rotation = display?.rotation ?: Surface.ROTATION_0
+        if (width == 0 || height == 0 || (!force && previousRotation == rotation)) return
+        previousRotation = rotation
+
+        // TextureView already applies the sensor rotation and stretches the frame to its bounds.
+        val sensorQuarterTurn = sensorOrientation % 180 != 0
+        val naturalWidth = if (sensorQuarterTurn) stream.height else stream.width
+        val naturalHeight = if (sensorQuarterTurn) stream.width else stream.height
+        val displayQuarterTurn = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+        val rotatedWidth = if (displayQuarterTurn) naturalHeight else naturalWidth
+        val rotatedHeight = if (displayQuarterTurn) naturalWidth else naturalHeight
+        val cropScale = maxOf(width.toFloat() / rotatedWidth, height.toFloat() / rotatedHeight)
+        val centerX = width / 2f
+        val centerY = height / 2f
+        setTransform(Matrix().apply {
+            setScale(naturalWidth * cropScale / width, naturalHeight * cropScale / height, centerX, centerY)
+            postRotate(-rotation * 90f, centerX, centerY)
+        })
+    }
 }

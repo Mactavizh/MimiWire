@@ -6,14 +6,43 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
+
+internal enum class WavRecordingState { IDLE, RECORDING, SAVING, SAVED, FAILED }
+
+internal data class WavRecordingResult(val recordingId: Long, val path: String?, val error: String?)
+
+internal data class WavRecordingStatus(
+    val recordingId: Long = 0,
+    val recordingStartedElapsedMs: Long? = null,
+    val state: WavRecordingState = WavRecordingState.IDLE,
+    val path: String? = null,
+    val error: String? = null,
+) {
+    fun saving(id: Long): WavRecordingStatus =
+        if (id == recordingId && state == WavRecordingState.RECORDING) copy(state = WavRecordingState.SAVING) else this
+
+    fun completed(result: WavRecordingResult): WavRecordingStatus =
+        if (result.recordingId != recordingId ||
+            (state != WavRecordingState.RECORDING && state != WavRecordingState.SAVING)) this
+        else copy(
+            state = if (result.path != null) WavRecordingState.SAVED else WavRecordingState.FAILED,
+            path = result.path,
+            error = result.error,
+        )
+}
 
 internal class WavRecorder(
     private val file: File,
     private val sampleRate: Int = 48_000,
     private val channels: Int = 2,
+    val recordingId: Long = 0,
+    val recordingStartedElapsedMs: Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()),
+    private val onSaving: (Long) -> Unit = {},
+    private val onFinished: (WavRecordingResult) -> Unit = {},
 ) : Closeable {
     init {
         require(channels in 1..Short.MAX_VALUE / Short.SIZE_BYTES)
@@ -94,6 +123,7 @@ internal class WavRecorder(
                 try {
                     drain(output)
                 } finally {
+                    onSaving(recordingId)
                     output.setLength(HEADER_BYTES + bytesWritten)
                     output.seek(4)
                     output.writeInt(Integer.reverseBytes((36 + bytesWritten).toInt()))
@@ -108,6 +138,9 @@ internal class WavRecorder(
             isRecording = false
             activePaths.remove(filePath)
         }
+        val error = failure
+        onFinished(WavRecordingResult(recordingId, filePath.takeIf { error == null },
+            error?.let { it.message ?: "无法写入 WAV 文件" }))
     }
 
     private fun drain(output: RandomAccessFile) {

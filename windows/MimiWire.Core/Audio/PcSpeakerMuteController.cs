@@ -3,6 +3,8 @@ using System.Text.Json.Serialization;
 
 namespace MimiWire.Core.Audio;
 
+public enum PcSpeakerRestorePendingReason { None, UnmuteFailed, JournalCleanupFailed }
+
 internal interface IEndpointMuteBackend : IDisposable
 {
     bool IsReady => true;
@@ -63,10 +65,16 @@ internal sealed class PcSpeakerMuteController : IDisposable
 
     internal bool IsMutedByController => MutedEndpointId is not null;
 
-    internal bool IsRestorePending
+    internal bool IsRestorePending => RestorePendingReason != PcSpeakerRestorePendingReason.None;
+
+    internal PcSpeakerRestorePendingReason RestorePendingReason
     {
-        get { lock (_gate) return _restoreFailed || _journalRecoveryPending || _cleanupPending; }
+        get { lock (_gate) return PendingReasonLocked; }
     }
+
+    private PcSpeakerRestorePendingReason PendingReasonLocked => _restoreFailed ? PcSpeakerRestorePendingReason.UnmuteFailed :
+        _journalRecoveryPending || _cleanupPending ? PcSpeakerRestorePendingReason.JournalCleanupFailed :
+        PcSpeakerRestorePendingReason.None;
 
     internal bool OwnsJournal
     {
@@ -174,14 +182,14 @@ internal sealed class PcSpeakerMuteController : IDisposable
                 return;
             _desiredMute = desiredMute;
             string? previousMuted = _mutedEndpointId;
-            bool previousPending = _restoreFailed || _journalRecoveryPending || _cleanupPending;
+            var previousPending = PendingReasonLocked;
             if (!EnsureJournalOwnershipLocked())
                 return;
             if (desiredMute && resolveDefault)
                 defaultId = _backend.GetDefaultMultimediaRenderEndpointId();
             ApplyMute(desiredMute ? defaultId : null);
             changed = !string.Equals(previousMuted, _mutedEndpointId, StringComparison.OrdinalIgnoreCase) ||
-                previousPending != (_restoreFailed || _journalRecoveryPending || _cleanupPending);
+                previousPending != PendingReasonLocked;
         }
         if (changed)
             StateChanged?.Invoke();
@@ -342,10 +350,10 @@ internal sealed class PcSpeakerMuteController : IDisposable
             if (!EnsureJournalOwnershipLocked())
                 return;
             string? previousMuted = _mutedEndpointId;
-            bool previousPending = _restoreFailed || _journalRecoveryPending || _cleanupPending;
+            var previousPending = PendingReasonLocked;
             ApplyMute(_desiredMute ? _backend.GetDefaultMultimediaRenderEndpointId() : null);
             changed = !string.Equals(previousMuted, _mutedEndpointId, StringComparison.OrdinalIgnoreCase) ||
-                previousPending != (_restoreFailed || _journalRecoveryPending || _cleanupPending);
+                previousPending != PendingReasonLocked;
         }
         if (changed)
             StateChanged?.Invoke();

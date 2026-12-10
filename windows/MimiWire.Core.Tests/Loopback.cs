@@ -28,21 +28,42 @@ internal static partial class Program
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        Task<MockPhoneResult> phone = RunMockPhoneAsync(listener, phoneId, PairingMode.Sas, revoke.Task, ct);
+        var mediaStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stoppedBeforePhoneReport = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<MockPhoneResult>? phone = null;
+        var setupTimer = new ManualTimerProvider();
         try
         {
-            await using (var session = new MimiWireClientSession(identityPath, telemetryPath, silentSink: true))
+            await using (var session = new MimiWireClientSession(identityPath, telemetryPath, silentSink: true,
+                settingsPath: null, ephemeralIdentity: false, muteBackend: null, pendingMutePath: null, setupTimeProvider: setupTimer))
             {
+                await CheckSasPeerClosedAsync(session, listener, phoneId, port, ct);
+                string? closedSessionId = session.GetSnapshot().SessionId;
+                phone = RunMockPhoneAsync(listener, phoneId, PairingMode.Sas, revoke.Task, ct, mediaStopped, stoppedBeforePhoneReport);
+                long started = Stopwatch.GetTimestamp();
                 Task connected = session.ConnectLanAsync("127.0.0.1", port, autoAcceptSas: false, ct);
-                SessionSnapshot pending = await WaitSnapshotAsync(session, s => s.SasCode is not null, ct);
+                SessionSnapshot pending = await WaitSnapshotAsync(session, s => s.SasCode is not null, ct, closedSessionId);
                 Equal(PairingState.PairingPending, pending.PairingState, "loopback pairing pending");
                 Check(pending.SasCode!.Length == 6, "live SAS code");
-                session.ConfirmSas(true);
+                Equal(TimeSpan.FromSeconds(65), setupTimer.InitialDelay, "transport setup uses its own short timeout");
+                Equal(TimeSpan.FromSeconds(120), setupTimer.CurrentDelay, "SAS rearms the actual handshake timeout for a full 120 seconds");
+                Check(pending.SasExpiresAtTimestamp is long deadline &&
+                    deadline >= started + 120 * Stopwatch.Frequency &&
+                    deadline <= Stopwatch.GetTimestamp() + 120 * Stopwatch.Frequency,
+                    "manual SAS starts its own monotonic 120-second deadline");
+                session.ConfirmSas(Guid.NewGuid(), false);
+                Equal(pending.SasExpiresAtTimestamp, session.GetSnapshot().SasExpiresAtTimestamp,
+                    "refreshing the current attempt preserves its deadline");
+                session.ConfirmSas(pending.SasAttemptId!.Value, true);
                 await connected;
                 SessionSnapshot paired = session.GetSnapshot();
                 Equal(PairingState.Paired, paired.PairingState, "loopback paired");
                 Equal(LinkState.Connected, paired.LinkState, "loopback link connected");
-                Equal("Mock XT2125-4", paired.ConnectedDevice?.DeviceName, "loopback device");
+                Equal("SAMPLE-A", paired.ConnectedDevice?.DeviceName, "loopback authenticates the phone model name");
+                Check(paired.SasExpiresAtTimestamp is null, "confirmed attempt clears its deadline");
+                Equal(StreamFlowState.Off, paired.PhoneMedia, "PC has not received the phone's pending S1 state");
+                await session.StopAllStreamsAsync();
+                await stoppedBeforePhoneReport.Task.WaitAsync(ct);
                 await WaitSnapshotAsync(session, s => s is { PeakL: > .1f, PeakR: > .1f, PhoneMedia: StreamFlowState.ActiveAudible }, ct);
                 var played = await WaitSnapshotAsync(session, s => s.ReceiverStats.RxPackets == LoopbackPacketCount, ct);
                 Equal(0L, played.AuthFailures + played.ReplaysDropped, "loopback authenticated frames");
@@ -51,6 +72,9 @@ internal static partial class Program
                 var waiting = await WaitSnapshotAsync(session, s => s.PeerCaptureState == PeerCaptureAuthState.RevokedBySystem, ct);
                 Equal(StreamFlowState.WaitingAuth, waiting.PhoneMedia, "projection revocation stream state");
                 Equal(LinkState.Connected, waiting.LinkState, "projection revocation preserves the link");
+                await session.StopPhoneMediaAsync();
+                await mediaStopped.Task.WaitAsync(ct);
+                Equal(StreamFlowState.Off, session.GetSnapshot().PhoneMedia, "user stop clears waiting authorization");
                 await session.DisconnectAsync();
                 Equal(LinkState.Disconnected, session.GetSnapshot().LinkState, "clean PC disconnect");
             }
@@ -70,11 +94,31 @@ internal static partial class Program
                 Str(line, "to") == "RevokedBySystem"), "capture permission transition recorded");
 
             phone = RunMockPhoneAsync(listener, phoneId, PairingMode.PairedResume, Task.CompletedTask, ct);
+            var store = new IdentityStore(identityPath);
+            string fingerprint = ProtocolCrypto.Fingerprint(ProtocolCrypto.ExportPoint(phoneId.ExportParameters(false)));
+            store.Pin("adb:fictional-alias", fingerprint);
+            using var unrelatedIdentity = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string unrelatedFingerprint = ProtocolCrypto.Fingerprint(ProtocolCrypto.ExportPoint(unrelatedIdentity.ExportParameters(false)));
+            store.Pin("bt:020000000004", unrelatedFingerprint);
             await using (var session = new MimiWireClientSession(identityPath, telemetryPath, silentSink: true))
             {
+                var saved = await session.ListPairedDevicesAsync();
+                Equal(2, saved.Count, "paired devices are grouped by authenticated fingerprint");
+                var entry = saved.Single(device => device.Fingerprint == fingerprint);
+                Equal("SAMPLE-A", entry.Name, "authenticated model name persisted");
+                Check(entry.LastConnectedAt is not null && entry.LastTransport == TransportKind.LanUdp, "last connection persisted");
+                Check(saved.Single(device => device.Fingerprint == unrelatedFingerprint).Name is null, "legacy pin needs no fabricated name");
                 await session.ConnectLanAsync("127.0.0.1", port, autoAcceptSas: false, ct);
                 Equal(PairingState.Paired, session.GetSnapshot().PairingState, "persistent identity resumed");
-                await session.DisconnectAsync();
+                Equal("SAMPLE-A", session.GetSnapshot().ConnectedDevice?.DeviceName, "blank hello preserves authenticated name");
+                await session.RevokePairedDeviceAsync("missing-fingerprint");
+                Equal(LinkState.Connected, session.GetSnapshot().LinkState, "unknown revoke does not disconnect");
+                await session.RevokePairedDeviceAsync(fingerprint);
+                Equal(LinkState.Disconnected, session.GetSnapshot().LinkState, "revoking connected fingerprint disconnects");
+                Equal(PairingState.Revoked, session.GetSnapshot().PairingState, "revocation is observable on the disconnected session");
+                Equal(unrelatedFingerprint, (await session.ListPairedDevicesAsync()).Single().Fingerprint, "unrelated pair remains");
+                Check(store.PinFor("adb:fictional-alias") is null && store.PinFor($"lan:127.0.0.1:{port}") is null,
+                    "revoke removes every locator for the selected fingerprint");
             }
             MockPhoneResult resume = await phone.WaitAsync(ct);
             Bytes(pairedPhone.ClientIdentity, resume.ClientIdentity, "resume kept PC identity");
@@ -82,12 +126,14 @@ internal static partial class Program
             Check(resume.CleanDisconnect, "resumed link closed cleanly");
             Console.WriteLine("PASS loopback SAS, signed pairing resume, encrypted TCP hello, UDP bind, 200 Opus frames, " +
                 "audible PCM, permission loss and clean disconnect");
+            Console.WriteLine("PASS phone EOF cancels pending SAS and allows immediate reconnect; stop all sends S1 stop before state arrives");
+            Console.WriteLine("PASS authenticated device enumeration, saved connection metadata and fingerprint revocation");
             await CheckPhaseTwoLoopbackAsync(directory, listener, phoneId, ct);
         }
         finally
         {
             await timeout.CancelAsync();
-            await ((Task)phone).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (phone is not null) await ((Task)phone).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             File.Delete(identityPath);
             File.Delete(telemetryPath);
             File.Delete(Path.Combine(directory, "qr-identity.json"));
@@ -97,10 +143,34 @@ internal static partial class Program
         }
     }
 
+    private static async Task CheckSasPeerClosedAsync(MimiWireClientSession session, TcpListener listener, ECDsa phoneId,
+        int port, CancellationToken ct)
+    {
+        var drop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task phone = CloseAfterAuthAsync();
+        Task connecting = session.ConnectLanAsync("127.0.0.1", port, autoAcceptSas: false, ct);
+        var pending = await WaitSnapshotAsync(session, s => s.SasAttemptId is not null, ct);
+        Check(!connecting.IsCompleted && pending.SasCode is not null, "SAS is awaiting local confirmation before EOF");
+        drop.SetResult();
+        await phone;
+        await ExpectFailureAsync<SasConnectionClosedException>(connecting.WaitAsync(TimeSpan.FromSeconds(3), ct),
+            "phone EOF ends SAS without local confirmation or the pairing timer");
+        Check(session.GetSnapshot() is { LinkState: LinkState.Disconnected, PairingState: PairingState.Unpaired,
+            SasAttemptId: null, SasCode: null, SasExpiresAtTimestamp: null }, "EOF clears all pending SAS state");
+
+        async Task CloseAfterAuthAsync()
+        {
+            using var socket = await listener.AcceptTcpClientAsync(ct);
+            using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            await MockHandshakeAsync(socket.GetStream(), udp, phoneId, PairingMode.Sas, ct, closeAfterAuth: drop.Task);
+        }
+    }
+
     private sealed record MockPhoneResult(byte[] ClientIdentity, byte[] ClientEphemeral, bool CleanDisconnect);
 
     private static async Task<MockPhoneResult> RunMockPhoneAsync(TcpListener listener, ECDsa identity,
-        PairingMode expectedMode, Task permissionRevoked, CancellationToken ct)
+        PairingMode expectedMode, Task permissionRevoked, CancellationToken ct, TaskCompletionSource? mediaStopped = null,
+        TaskCompletionSource? stoppedBeforePhoneReport = null)
     {
         using var socket = await listener.AcceptTcpClientAsync(ct);
         socket.NoDelay = true;
@@ -113,7 +183,8 @@ internal static partial class Program
             codec.Encode(FrameType.ControlJson, JsonSerializer.SerializeToUtf8Bytes(control), FrameLink.Stream), ct);
         await SendControlAsync(new
         {
-            v = 1, op = "hello", device_id = "406d42d7-53bb-4641-bfb5-25846e7ccc57", device_name = "Mock XT2125-4",
+            v = 1, op = "hello", device_id = "406d42d7-53bb-4641-bfb5-25846e7ccc57",
+            device_name = expectedMode == PairingMode.PairedResume ? " " : "SAMPLE-A",
             platform = "android", app_ver = "1.0.0", capabilities = new[] { "opus", "pcm16", "red" }
         });
         var probe = await udp.ReceiveAsync(ct);
@@ -130,6 +201,13 @@ internal static partial class Program
         Task pong = AnswerPingsAsync(udp, codec, probe.RemoteEndPoint, keepalive.Token);
         try
         {
+            if (stoppedBeforePhoneReport is not null)
+            {
+                // Hold waiting_auth on the phone side until the PC has cancelled the pending intent.
+                var earlyStop = await ReadControlAsync(stream, codec, "stream_stop", 1, ct);
+                Equal("user_stop", Str(earlyStop, "reason"), "stop all clears S1 intent before waiting_auth reaches the PC");
+                stoppedBeforePhoneReport.SetResult();
+            }
             await SendControlAsync(new
             {
                 v = 1, op = "stream_start", stream_id = 1, cfg_epoch = 1, codec = "opus", sample_rate = 48000,
@@ -143,6 +221,9 @@ internal static partial class Program
             {
                 v = 1, op = "stream_state", stream_id = 1, state = "waiting_auth", detail = "projection_stopped"
             });
+            var stop = await ReadControlAsync(stream, codec, "stream_stop", 1, ct);
+            Equal("user_stop", Str(stop, "reason"), "S1 sends stream_stop without receiving audio");
+            mediaStopped?.SetResult();
             return new MockPhoneResult(handshake.ClientIdentity, handshake.ClientEphemeral,
                 await stream.ReadAsync(new byte[1], ct) == 0);
         }
@@ -167,7 +248,13 @@ internal static partial class Program
         string locator = $"lan:127.0.0.1:{port}";
         var store = new IdentityStore(identityPath);
         await using var session = new MimiWireClientSession(identityPath, Path.Combine(directory, "qr-metrics.jsonl"),
-            silentSink: true, settingsPath, ephemeralIdentity: false, muteBackend, pendingMutePath);
+            silentSink: true, settingsPath, ephemeralIdentity: false, muteBackend, pendingMutePath,
+            id => id switch
+            {
+                "speaker" => VirtualMicEndpointState.Unrecognized,
+                "unplugged-cable" => VirtualMicEndpointState.Disconnected,
+                _ => VirtualMicEndpointState.Ready
+            });
 
         using var offer = JsonDocument.Parse(session.CreateLanQrOffer(["127.0.0.1"]));
         var json = offer.RootElement;
@@ -215,7 +302,7 @@ internal static partial class Program
         await Send(new
         {
             v = 1, op = "hello", device_id = "406d42d7-53bb-4641-bfb5-25846e7ccc57",
-            device_name = "Mock XT2125-4", platform = "android", app_ver = "2.0.0",
+            device_name = "Mock SAMPLE-A", platform = "android", app_ver = "2.0.0",
             capabilities = new[] { "opus", "pcm16", "red" }
         });
         var probe = await udp.ReceiveAsync(ct);
@@ -243,6 +330,21 @@ internal static partial class Program
         Equal((byte)2, first.Header.Flags, "first audible Stream 2 packet signals epoch");
         Equal(0U, first.Header.Seq, "first Stream 2 session sequence");
 
+        var opus = new AudioStreamConfig("opus", 10, 160, 1, "audio", 1);
+        await session.SetVirtualMicEndpointAsync("speaker");
+        await Send(opus.Control("stream_start", 3));
+        var deniedSpeaker = await ReadControlAsync(stream, codec, "stream_stop", 3, ct);
+        Equal("endpoint_lost", Str(deniedSpeaker, "reason"), "phone-originated S3 refuses the physical speaker");
+        var invalidS3 = session.GetSnapshot();
+        Equal("speaker", invalidS3.SelectedVirtualMicEndpointId, "invalid S3 selection remains available to UI");
+        Equal(VirtualMicEndpointState.Unrecognized, invalidS3.VirtualMicEndpointState, "S3 identifies an unrecognized endpoint");
+        Check(invalidS3.ActiveMicEndpoint is null && invalidS3.PhoneMicConfig is null, "S3 never plays without a recognized cable");
+        await session.SetVirtualMicEndpointAsync("unplugged-cable");
+        var disconnectedS3 = session.GetSnapshot();
+        Equal("unplugged-cable", disconnectedS3.SelectedVirtualMicEndpointId, "disconnected S3 selection preserves its ID");
+        Equal(VirtualMicEndpointState.Disconnected, disconnectedS3.VirtualMicEndpointState, "S3 distinguishes a disconnected cable");
+
+        await session.SetVirtualMicEndpointAsync("test-cable");
         await session.StartPhoneMicAsync("raw", ct);
         var request = await ReadControlAsync(stream, codec, "stream_request", 3, ct);
         Check(request.GetProperty("enabled").GetBoolean(), "phone mic start request");
@@ -251,7 +353,7 @@ internal static partial class Program
         var awaitingMic = await WaitSnapshotAsync(session, s => s.PhoneMic == StreamFlowState.WaitingAuth, ct);
         Equal(PeerCaptureAuthState.NotGranted, awaitingMic.PeerMicAuthState, "mic permission state");
         Equal(LinkState.Connected, awaitingMic.LinkState, "mic permission keeps link alive");
-        var opus = new AudioStreamConfig("opus", 10, 160, 1, "audio", 1);
+        session.UpdateS1EndpointStatus(new(OutputEndpointState.Ready, new("SPEAKER", "Test speaker", true, 48000, 2)));
         await Send(opus.Control("stream_start", 1));
         await Send(opus.Control("stream_start", 3));
         await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == opus && s.PhoneMicConfig == opus &&
@@ -272,6 +374,9 @@ internal static partial class Program
             ReceiverStats.RxPackets: 30, MicReceiverStats.RxPackets: 30
         }, ct);
         Equal(0L, live.AuthFailures + live.ReplaysDropped, "all three streams authenticate");
+        var waveform = session.GetWaveformSample();
+        Check(waveform is { HasActiveAudio: true, S1Rms: > 0, S2Rms: > 0, S3Rms: > 0, S4Rms: 0 },
+            "waveform exposes live streams and zero for an inactive stream");
         Console.WriteLine("PASS simultaneous phone media, PC 440 Hz stereo and phone mic, with independent mic authorization");
 
         var highRate = opus with { BitrateKbps = 320 };
@@ -299,9 +404,14 @@ internal static partial class Program
             var proposal = await ReadControlAsync(stream, codec, "config_propose", id, ct);
             Equal("pcm16", Str(proposal, "codec"), $"Stream {id} PCM proposal");
             Equal(0, Int(proposal, "red_depth"), $"Stream {id} PCM proposal disables RED");
+            var pending = session.GetSnapshot();
+            Equal(RemoteConfigConfirmation.Pending, id == 1 ? pending.S1ConfigConfirmation : pending.S3ConfigConfirmation,
+                "proposal remains pending until the phone responds");
             await Send(pcm.Control("config_ack", id));
         }
-        await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == pcm && s.PhoneMicConfig == pcm, ct);
+        await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == pcm && s.PhoneMicConfig == pcm &&
+            s.S1ConfigConfirmation == RemoteConfigConfirmation.Confirmed &&
+            s.S3ConfigConfirmation == RemoteConfigConfirmation.Confirmed, ct);
         var pcPcm = await ReadPcAudioAsync(udp, codec, client, f => f.Type == FrameType.AudioPcm16, ct);
         Equal((byte)((pcEpoch + 1) & 255), pcPcm.Header.CfgEpoch, "PCM media matches ACK epoch");
         Check((pcPcm.Header.Flags & 2) != 0 && pcPcm.Header.Seq > afterRateAck.Header.Seq,
@@ -355,16 +465,77 @@ internal static partial class Program
         await Send(new { v = 1, op = "error", message = "mic restoration check" });
         var restored = await WaitSnapshotAsync(session, s => s.StatusMessage == "mic restoration check", ct);
         Equal(StreamFlowState.Off, restored.PhoneMic, "unsolicited mic start after endpoint recovery is ignored");
+        await Send(new { v = 1, op = "stream_state", stream_id = 3, state = "stopped", detail = "endpoint_lost" });
+        await Send(pcm.Control("stream_start", 3));
+        await WaitSnapshotAsync(session, s => s.PhoneMicConfig == pcm, ct);
+        await session.StopPhoneMicAsync();
+        var phoneInitiatedStop = await ReadControlAsync(stream, codec, "stream_stop", 3, ct);
+        Equal("user_stop", Str(phoneInitiatedStop, "reason"), "PC can stop phone-initiated S3");
+        Equal(0f, session.GetWaveformSample().S3Rms, "stopped S3 waveform clears immediately");
 
         await Send(new { v = 1, op = "stream_stop", stream_id = 2, reason = "user_stop" });
         await WaitSnapshotAsync(session, s => s.PcSystem == StreamFlowState.Off, ct);
         await session.StartPcAudioAsync(syntheticTone: true, ct);
         await ReadControlAsync(stream, codec, "stream_start", 2, ct);
         await WaitSnapshotAsync(session, s => s.PcSourceMuteConflictsWithStream1 && !s.PcSpeakerMutedByMimiWire, ct);
-        await session.StopPhoneMediaAsync();
-        await ReadControlAsync(stream, codec, "stream_stop", 1, ct);
+        var originalOutput = new RenderEndpoint("earphones", "Test earphones", false, 48000, 2);
+        var defaultOutput = new RenderEndpoint("speaker", "Test speaker", true, 48000, 2);
+        var route = new S1OutputRoute(originalOutput.EndpointId);
+        route.Resolve(defaultOutput.EndpointId, ExplicitOutputDisconnectBehavior.Stop, _ => originalOutput);
+        var fallbackSettings = session.GetAudioSettings() with
+        {
+            ExplicitOutputDisconnectBehavior = ExplicitOutputDisconnectBehavior.FallbackToSystemDefault
+        };
+        var fallbackApplied = await session.ApplyAudioSettingsWithResultAsync(fallbackSettings, ct);
+        Check(fallbackApplied.AppliedLocally, "S1 fallback preference applies");
+        var fallback = route.Resolve(defaultOutput.EndpointId, fallbackSettings.ExplicitOutputDisconnectBehavior,
+            id => id == defaultOutput.EndpointId ? defaultOutput : null);
+        Equal(OutputEndpointState.FollowingDefault, fallback.State, "S1 follows default after opening it");
+        session.UpdateS1EndpointStatus(fallback);
+        var fellBack = await WaitSnapshotAsync(session, s => s.S1EndpointLost?.FellBackToSystemDefault == true, ct);
+        Equal(pcm, fellBack.PhoneMediaConfig, "S1 fallback keeps the incoming stream active");
+        await session.ApplyAudioSettingsWithResultAsync(fallbackSettings with
+        {
+            ExplicitOutputDisconnectBehavior = ExplicitOutputDisconnectBehavior.Stop
+        }, ct);
+        route.ApplyDisconnectBehavior(ExplicitOutputDisconnectBehavior.Stop);
+        Check(!route.FollowsDefault, "disabling S1 fallback reselects the retained explicit output on the same route");
+        session.UpdateS1EndpointStatus(route.Resolve(defaultOutput.EndpointId, ExplicitOutputDisconnectBehavior.Stop, id =>
+        {
+            Equal(originalOutput.EndpointId, id, "S1 Stop keeps the missing explicit selection");
+            return null;
+        }));
+        var mediaStop = await ReadControlAsync(stream, codec, "stream_stop", 1, ct);
+        Equal("endpoint_lost", Str(mediaStop, "reason"), "S1 Stop uses the existing protocol reason");
+        var stoppedS1 = session.GetSnapshot();
+        Equal("Test earphones", stoppedS1.S1EndpointLost?.FriendlyName, "S1 status retains the lost endpoint name");
+        Equal(0f, session.GetWaveformSample().S1Rms, "stopped S1 waveform clears immediately");
         await WaitSnapshotAsync(session, s => !s.PcSourceMuteConflictsWithStream1 && s.PcSpeakerMutedByMimiWire, ct);
         Check(muteBackend.IsMuted("speaker"), "stopping Stream 1 restores source mute while Stream 2 continues");
+        session.UpdateS1EndpointStatus(route.Resolve(defaultOutput.EndpointId, ExplicitOutputDisconnectBehavior.Stop, _ => originalOutput));
+        var replugged = session.GetSnapshot();
+        Check(route.Loss is null && replugged is { S1EndpointLost: null, PhoneMedia: StreamFlowState.Off } &&
+            replugged.ActiveOutputEndpoint == originalOutput, "replugging the explicit output clears the warning and leaves S1 off");
+
+        await Send(pcm.Control("stream_start", 1));
+        await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == pcm, ct);
+        await session.ApplyAudioSettingsWithResultAsync(fallbackSettings, ct);
+        var openAttempts = new List<string?>();
+        var failedFallback = route.Resolve(defaultOutput.EndpointId, fallbackSettings.ExplicitOutputDisconnectBehavior, id =>
+        {
+            openAttempts.Add(id);
+            return null; // The explicit device disappeared, and opening the known default ID failed.
+        });
+        Check(openAttempts.SequenceEqual([originalOutput.EndpointId, defaultOutput.EndpointId]),
+            "missing explicit output tries to open the existing default endpoint");
+        Check(failedFallback is { State: OutputEndpointState.EndpointMissing, Endpoint: null,
+            S1Loss.FellBackToSystemDefault: false }, "failed default open keeps S1 unavailable");
+        session.UpdateS1EndpointStatus(failedFallback);
+        var fallbackStop = await ReadControlAsync(stream, codec, "stream_stop", 1, ct);
+        Equal("endpoint_lost", Str(fallbackStop, "reason"), "failed automatic fallback sends endpoint_lost");
+        Check(session.GetSnapshot() is { PhoneMedia: StreamFlowState.ErrorActionRequired, PhoneMediaConfig: null },
+            "failed automatic fallback stops S1");
+        Console.WriteLine("PASS S1 stops when automatic fallback cannot open the existing default output");
         long stopStart = Stopwatch.GetTimestamp();
         await session.StopPcAudioAsync();
         await session.StopPcAudioAsync();
@@ -376,7 +547,14 @@ internal static partial class Program
         Check((end.Header.Flags & 4) != 0 && end.Header.Seq > pcPcm.Header.Seq, "Stream 2 EOS is silent with fresh sequence");
         var stop = await ReadControlAsync(stream, codec, "stream_stop", 2, ct);
         Equal("user_stop", Str(stop, "reason"), "Stream 2 stop reason");
+        Equal(default(AudioWaveformSample), session.GetWaveformSample(), "waveform is zero once all streams stop");
+        await session.StartPcAudioAsync(syntheticTone: true, ct);
+        await WaitSnapshotAsync(session, s => s.PcSpeakerMutedByMimiWire, ct);
+        muteBackend.FailUnmute = true;
         await session.DisconnectAsync();
+        Equal(PcSpeakerRestorePendingReason.UnmuteFailed, session.GetTrayState().RestorePendingReason,
+            "speaker recovery remains pending after disconnect");
+        muteBackend.FailUnmute = false;
 
         using var receiver = new CoreReceiver(MwReceiverConfig.Balanced);
         EndpointStatus? status = null;
@@ -482,7 +660,7 @@ internal static partial class Program
 
     private static async Task<MockHandshake?> MockHandshakeAsync(Stream stream, UdpClient udp, ECDsa identity,
         PairingMode mode, CancellationToken ct, byte[]? qr = null, string? fingerprint = null,
-        bool expectWrongSecret = false)
+        bool expectWrongSecret = false, Task? closeAfterAuth = null)
     {
         byte[] commit = await HandshakeClient.ReadMessageAsync(stream, 36, ct);
         Equal(36, commit.Length, "mock HS_CLIENT_COMMIT length");
@@ -510,6 +688,11 @@ internal static partial class Program
         byte[] hash = SHA256.HashData(transcript);
         byte[] signature = ProtocolCrypto.Sign(identity, client: false, hash);
         await HandshakeClient.WriteMessageAsync(stream, (byte[])[4, 0, ..signature], ct);
+        if (closeAfterAuth is not null)
+        {
+            await closeAfterAuth.WaitAsync(ct);
+            return null;
+        }
         byte[] finish = await HandshakeClient.ReadMessageAsync(stream, 66, ct);
         if (expectWrongSecret)
         {
@@ -589,12 +772,13 @@ internal static partial class Program
     }
 
     private static async Task<SessionSnapshot> WaitSnapshotAsync(MimiWireClientSession session,
-        Func<SessionSnapshot, bool> met, CancellationToken ct)
+        Func<SessionSnapshot, bool> met, CancellationToken ct, string? previousSessionId = null)
     {
         SessionSnapshot snapshot = session.GetSnapshot();
         while (!met(snapshot))
         {
-            Check(snapshot.LinkState != LinkState.Disconnected, "unexpected loopback close: " + snapshot.StatusMessage);
+            Check(snapshot.LinkState != LinkState.Disconnected || previousSessionId is not null && snapshot.SessionId == previousSessionId,
+                "unexpected loopback close: " + snapshot.StatusMessage);
             try { await Task.Delay(10, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

@@ -40,7 +40,7 @@ class MimiWireTileService : TileService() {
         if (state.listening) {
             val stopped = MimiWireService.dispatch(this, Commands.STOP_SERVER)
             refreshTile(if (stopped) state.copy(listening = false) else MimiWireRuntime.state.value)
-        } else if (!MimiWireService.dispatch(this, Commands.START_SERVER)) {
+        } else if (!MimiWireService.startListening(this)) {
             launchStartActivity()
         }
     }

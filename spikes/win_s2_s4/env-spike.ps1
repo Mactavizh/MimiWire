@@ -1,6 +1,6 @@
-. E:\Others\Workplace\Codex\MimiWire\scripts\env.ps1
+. (Join-Path $PSScriptRoot '..\..\scripts\env.ps1')
 
-# The restricted build account can read E:\DevTools but cannot write E:\DevCache.
+# Keep spike-specific caches with its build output.
 $spikeCache = Join-Path $PSScriptRoot 'build\cache'
 $env:DOTNET_CLI_HOME = Join-Path $spikeCache 'dotnet-cli'
 $env:NUGET_PACKAGES = Join-Path $spikeCache 'nuget'

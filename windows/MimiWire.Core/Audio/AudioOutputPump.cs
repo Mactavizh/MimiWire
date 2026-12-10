@@ -1,4 +1,5 @@
 using MimiWire.Core.Native;
+using MimiWire.Core.Session;
 
 namespace MimiWire.Core.Audio;
 
@@ -11,6 +12,8 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
 
     internal (float Left, float Right) Peaks => (Volatile.Read(ref _peakL), Volatile.Read(ref _peakR));
     internal (float Left, float Right) Rms => (Volatile.Read(ref _rmsL), Volatile.Read(ref _rmsR));
+    private float _waveformRms;
+    internal float WaveformRms => Volatile.Read(ref _active) == 0 ? 0 : Volatile.Read(ref _waveformRms);
     internal bool Active { set => Volatile.Write(ref _active, value ? 1 : 0); }
     internal bool Muted { set => Volatile.Write(ref _muted, value ? 1 : 0); }
     internal float Gain { get => Volatile.Read(ref _gain); set => Volatile.Write(ref _gain, value); }
@@ -28,7 +31,7 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
 
     internal void Fill(Span<float> pcm, ulong clock, ulong nowUs)
     {
-        if (Volatile.Read(ref _active) == 0 || receiver.Pull(pcm, clock, nowUs) != MwStatus.Ok)
+        if (pcm.IsEmpty || Volatile.Read(ref _active) == 0 || receiver.Pull(pcm, clock, nowUs) != MwStatus.Ok)
         {
             pcm.Clear();
             ClearPeaks();
@@ -39,12 +42,14 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
         float right = 0;
         double energyL = 0;
         double energyR = 0;
+        double outputEnergy = 0;
         for (int i = 0; i < pcm.Length; i += 2)
         {
             energyL += pcm[i] * pcm[i];
             energyR += pcm[i + 1] * pcm[i + 1];
             pcm[i] = SoftClip(pcm[i] * gain);
             pcm[i + 1] = SoftClip(pcm[i + 1] * gain);
+            outputEnergy += pcm[i] * pcm[i] + pcm[i + 1] * pcm[i + 1];
             left = Math.Max(left, Math.Abs(pcm[i]));
             right = Math.Max(right, Math.Abs(pcm[i + 1]));
         }
@@ -52,6 +57,7 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
         Volatile.Write(ref _peakR, right);
         Volatile.Write(ref _rmsL, (float)Math.Sqrt(2 * energyL / pcm.Length));
         Volatile.Write(ref _rmsR, (float)Math.Sqrt(2 * energyR / pcm.Length));
+        Volatile.Write(ref _waveformRms, (float)Math.Sqrt(outputEnergy / pcm.Length));
     }
 
     internal void ClearPeaks()
@@ -60,5 +66,6 @@ internal sealed class AudioOutputPump(CoreReceiver receiver)
         Volatile.Write(ref _peakR, 0);
         Volatile.Write(ref _rmsL, 0);
         Volatile.Write(ref _rmsR, 0);
+        Volatile.Write(ref _waveformRms, 0);
     }
 }

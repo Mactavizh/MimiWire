@@ -12,7 +12,14 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../MimiWire.Core/MimiWire.Core.csproj" />
+    <Compile Include="../MimiWire.App/AppSettingsCoordinator.cs" Link="AppSettingsCoordinator.cs" />
+    <Compile Include="../MimiWire.App/ConnectionFailure.cs" Link="ConnectionFailure.cs" />
+    <Compile Include="../MimiWire.App/FlyoutProbe.cs" Link="FlyoutProbe.cs" />
     <Content Include="../../tests/golden/protocol_vectors.json" Link="protocol_vectors.json"
              CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="RunCoreTestExecutable" AfterTargets="VSTest">
+    <CallTarget Targets="Build" Condition="'$(VSTestNoBuild)' != 'true'" />
+    <Exec Command="dotnet &quot;$(TargetPath)&quot;" />
+  </Target>
 </Project>

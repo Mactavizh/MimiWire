@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using MimiWire.Core.Session;
+using MimiWire.Core.Transport;
 
 namespace MimiWire.Core.Protocol;
 
@@ -12,7 +14,9 @@ internal sealed class IdentityStore
     private readonly object _memoryLock = new();
     private StoredIdentity? _ephemeralData;
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-    private sealed record StoredIdentity(int V, Guid DeviceId, byte[] PrivateKey, Dictionary<string, string> Peers);
+    private sealed record PeerDetails(string Name, DateTimeOffset LastConnectedAt, TransportKind Transport);
+    private sealed record StoredIdentity(int V, Guid DeviceId, byte[] PrivateKey, Dictionary<string, string> Peers,
+        Dictionary<string, PeerDetails>? Details = null);
 
     internal static string DefaultPath => Path.GetFullPath(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "identity.json"));
@@ -48,25 +52,50 @@ internal sealed class IdentityStore
 
     internal string? PinFor(string locator) => Access(data => data.Peers.GetValueOrDefault(locator));
 
-    internal void Pin(string locator, string fingerprint) => Access(data =>
+    internal (bool IsPaired, string? Name) PairedNameFor(string locator) => Access(data =>
+        data.Peers.TryGetValue(locator, out var fingerprint)
+            ? (true, data.Details?.GetValueOrDefault(fingerprint)?.Name)
+            : (false, (string?)null));
+
+    internal string? Pin(string locator, string fingerprint, string? name = null, TransportKind transport = default) => Access(data =>
     {
         if (data.Peers.TryGetValue(locator, out string? existing) && existing != fingerprint)
             throw new CryptographicException("The peer's identity changed. Revoke the saved pairing before pairing again.");
         data.Peers[locator] = fingerprint;
+        string? knownName = data.Details?.GetValueOrDefault(fingerprint)?.Name;
+        if (name is not null)
+        {
+            knownName = DiscoveredDevice.SpecificName(name) ?? knownName;
+            data = data with { Details = data.Details ?? new() };
+            data.Details[fingerprint] = new(knownName ?? "", DateTimeOffset.UtcNow, transport);
+        }
         Save(data);
-        return true;
+        return knownName;
     });
 
     internal void Revoke(string locator) => Access(data =>
     {
-        if (data.Peers.Remove(locator, out string? fingerprint))
-        {
-            foreach (string alias in data.Peers.Where(peer => peer.Value == fingerprint).Select(peer => peer.Key).ToArray())
-                data.Peers.Remove(alias);
-            Save(data);
-        }
-        return true;
+        return data.Peers.TryGetValue(locator, out string? fingerprint) && RemovePeer(data, fingerprint);
     });
+
+    internal bool RevokeFingerprint(string fingerprint) => Access(data => RemovePeer(data, fingerprint));
+
+    internal IReadOnlyList<PairedDevice> ListPeers() => Access(data => data.Peers.Values.Distinct(StringComparer.Ordinal)
+        .Select(fingerprint =>
+        {
+            var detail = data.Details?.GetValueOrDefault(fingerprint);
+            return new PairedDevice(fingerprint, detail?.Name, detail?.LastConnectedAt, detail?.Transport);
+        }).OrderByDescending(peer => peer.LastConnectedAt).ToArray());
+
+    private bool RemovePeer(StoredIdentity data, string fingerprint)
+    {
+        var aliases = data.Peers.Where(peer => peer.Value == fingerprint).Select(peer => peer.Key).ToArray();
+        if (aliases.Length == 0) return false;
+        foreach (string alias in aliases) data.Peers.Remove(alias);
+        data.Details?.Remove(fingerprint);
+        Save(data);
+        return true;
+    }
 
     private T Access<T>(Func<StoredIdentity, T> action)
     {

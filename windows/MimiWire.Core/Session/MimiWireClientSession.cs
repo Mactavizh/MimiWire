@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Net;
 using MimiWire.Core.Audio;
 using MimiWire.Core.Config;
 using MimiWire.Core.Native;
@@ -19,11 +21,16 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     private AudioSettings _audioSettings;
     private bool _settingsDirty;
     private readonly PcSpeakerMuteController? _pcMuteController;
+    private readonly AudioDeviceInventoryMonitor? _audioInventory;
     private readonly JsonlTelemetryWriter _telemetry;
     private readonly bool _silentSink;
+    private readonly Func<string, VirtualMicEndpointState>? _silentMicEndpointState;
     private SessionSnapshot _snapshot = new();
     private WasapiRenderer? _renderer;
     private EndpointStatus _endpoint = new(OutputEndpointState.FollowingDefault, null);
+    private Task? _s1Selection;
+    private readonly Func<CoreReceiver, MwReceiverConfig, MwStatus> _updateProfileReceiver;
+    private readonly TimeProvider _setupTimeProvider;
     private Task? _run;
     private CancellationTokenSource? _connection;
     private TaskCompletionSource<bool>? _sas;
@@ -43,10 +50,14 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     { }
 
     internal MimiWireClientSession(string? identityPath, string? telemetryPath, bool silentSink, string? settingsPath,
-        bool ephemeralIdentity, IEndpointMuteBackend? muteBackend, string? pendingMutePath)
+        bool ephemeralIdentity, IEndpointMuteBackend? muteBackend, string? pendingMutePath,
+        Func<string, VirtualMicEndpointState>? silentMicEndpointState = null,
+        Func<CoreReceiver, MwReceiverConfig, MwStatus>? updateProfileReceiver = null, TimeProvider? setupTimeProvider = null)
     {
         _identity = new IdentityStore(ephemeralIdentity ? null : identityPath, ephemeral: ephemeralIdentity);
         _settingsStore = new SettingsStore(settingsPath, ephemeral: ephemeralIdentity || (settingsPath is null && identityPath is not null));
+        _updateProfileReceiver = updateProfileReceiver ?? ((receiver, config) => receiver.UpdateConfig(config));
+        _setupTimeProvider = setupTimeProvider ?? TimeProvider.System;
         _audioSettings = _settingsStore.Load();
         _snapshot = _snapshot with
         {
@@ -59,6 +70,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         _receiver = new CoreReceiver(receiverConfig);
         _pump = new AudioOutputPump(_receiver) { Gain = _audioSettings.PhoneMediaVolume };
         _silentSink = silentSink;
+        _silentMicEndpointState = silentMicEndpointState;
         try
         {
             _micReceiver = new CoreReceiver(receiverConfig);
@@ -68,7 +80,9 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                 $"pc-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.jsonl"));
             if (!silentSink || muteBackend is not null)
             {
-                var backend = muteBackend ?? new WasapiEndpointMuteBackend();
+                if (muteBackend is null)
+                    _audioInventory = new AudioDeviceInventoryMonitor(change => AudioDeviceInventoryChanged?.Invoke(this, change));
+                var backend = muteBackend ?? new WasapiEndpointMuteBackend(_audioInventory!.Signal);
                 bool ephemeralJournal = muteBackend is not null && pendingMutePath is null && _settingsStore.IsEphemeral;
                 try { _pcMuteController = new PcSpeakerMuteController(backend, pendingMutePath, ephemeralJournal); }
                 catch { backend.Dispose(); throw; }
@@ -78,7 +92,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                     _snapshot = _snapshot with
                     {
                         PcSpeakerMutedByMimiWire = _pcMuteController.IsMutedByController,
-                        PcSpeakerRestorePending = _pcMuteController.IsRestorePending
+                        PcSpeakerRestorePending = _pcMuteController.IsRestorePending,
+                        PcSpeakerRestorePendingReason = _pcMuteController.RestorePendingReason
                     };
             }
         }
@@ -93,14 +108,25 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         {
             if (muteBackend is null)
                 _endpoint = new(OutputEndpointState.Ready, null);
-            _micEndpoint = new(OutputEndpointState.Ready, null);
         }
+    }
+
+    /// <summary>Raised off the UI thread when audio device lists should be refreshed.</summary>
+    public event EventHandler<AudioDeviceInventoryChange>? AudioDeviceInventoryChanged;
+
+    /// <summary>Raised off the UI thread when connection, preset or speaker badge state changes.</summary>
+    public event EventHandler<SessionTrayState>? TrayStateChanged;
+
+    public SessionTrayState GetTrayState()
+    {
+        lock (_sync) return SessionTrayState.From(_snapshot);
     }
 
     public SessionSnapshot GetSnapshot()
     {
         lock (_sync)
         {
+            PublishEndpoint();
             PublishMicEndpointRecovery();
             var peaks = _pump.Peaks;
             var micPeaks = _micPump.Peaks;
@@ -113,7 +139,22 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                 PcPeakL = capture?.PeakL ?? 0, PcPeakR = capture?.PeakR ?? 0,
                 PcMicPeakL = pcMic?.PeakL ?? 0, PcMicPeakR = pcMic?.PeakR ?? 0,
                 MicPeakL = micPeaks.Left, MicPeakR = micPeaks.Right,
-                MicOutputEndpointState = micEndpoint.State, ActiveMicEndpoint = micEndpoint.Endpoint };
+                MicOutputEndpointState = micEndpoint.State, ActiveMicEndpoint = micEndpoint.Endpoint,
+                VirtualMicEndpointState = GetVirtualMicState(micEndpoint), SelectedVirtualMicEndpointId = _micEndpointId };
+        }
+    }
+
+    public AudioWaveformSample GetWaveformSample()
+    {
+        lock (_sync)
+        {
+            bool s1 = _activeConnection?.Media.Receiving == true;
+            bool s3 = _activeConnection?.Mic.Receiving == true;
+            var s2 = _pcSender is { Config: not null } pc ? pc.Capture : null;
+            var s4 = _pcMicSender is { Config: not null } mic ? mic.Capture : null;
+            return AudioWaveformSample.From(s1 && !_snapshot.LocalMuted ? _pump.WaveformRms : 0,
+                s2?.WaveformRms ?? 0, s3 && !_snapshot.MicMuted ? _micPump.WaveformRms : 0,
+                s4?.WaveformRms ?? 0, s1 || s3 || s2 is not null || s4 is not null);
         }
     }
 
@@ -129,7 +170,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         {
             var (id, key) = _identity.Open();
             key.Dispose();
-            return await LanDiscovery.DiscoverAsync(id, ct).ConfigureAwait(false);
+            var devices = await LanDiscovery.DiscoverAsync(id, ct).ConfigureAwait(false);
+            return devices.Select(d => ResolveNetworkDevice(d, TransportKind.LanUdp)).ToArray();
         }
         finally
         {
@@ -138,8 +180,41 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         }
     }
 
-    public Task<IReadOnlyList<AdbDeviceInfo>> ListAdbDevicesAsync(CancellationToken ct) =>
-        AdbForwardTransport.ListDevicesAsync(ct);
+    public async Task<IReadOnlyList<AdbDeviceInfo>> ListAdbDevicesAsync(CancellationToken ct)
+    {
+        var devices = await AdbForwardTransport.ListDevicesAsync(ct).ConfigureAwait(false);
+        return devices.Select(ResolveAdbDevice).ToArray();
+    }
+
+    internal AdbDeviceInfo ResolveAdbDevice(AdbDeviceInfo device) => device with
+    {
+        PairedName = DiscoveredDevice.SpecificName(_identity.PairedNameFor(
+            FormatLocator(TransportKind.UsbAdb, device.Serial, 49160)).Name)
+    };
+
+    public async Task<IReadOnlyList<DiscoveredDevice>> DiscoverRndisAsync(IEnumerable<string> gateways, CancellationToken ct)
+    {
+        var addresses = gateways.Select(IPAddress.Parse).ToHashSet();
+        if (addresses.Count == 0) return [];
+        var (id, key) = _identity.Open();
+        key.Dispose();
+        var devices = await LanDiscovery.DiscoverAsync(id, ct, addresses).ConfigureAwait(false);
+        return devices.Select(d => ResolveNetworkDevice(d, TransportKind.UsbRndis)).ToArray();
+    }
+
+    public DiscoveredDevice DescribeRndisGateway(string host) =>
+        ResolveNetworkDevice(new(Guid.Empty, "", host, 49160, 0, []), TransportKind.UsbRndis);
+
+    internal DiscoveredDevice ResolveNetworkDevice(DiscoveredDevice device, TransportKind kind)
+    {
+        var (isPaired, name) = _identity.PairedNameFor(FormatLocator(kind, device.Host, device.TcpPort));
+        return device with
+        {
+            IsPaired = isPaired,
+            DeviceName = DiscoveredDevice.SpecificName(name) ?? DiscoveredDevice.SpecificName(device.DeviceName) ??
+                (kind == TransportKind.UsbRndis ? "USB 共享手机" : "局域网中的手机")
+        };
+    }
 
     public Task<IReadOnlyList<BluetoothDeviceInfo>> ListBluetoothDevicesAsync(CancellationToken ct = default) =>
         BluetoothRfcommTransport.ListPairedDevicesAsync(ct);
@@ -189,7 +264,10 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         {
             case TransportKind.UsbAdb:
                 var adbDevices = await ListAdbDevicesAsync(ct).ConfigureAwait(false);
-                if (!adbDevices.Any(device => device.IsConnected && device.Serial == address))
+                var adbDevice = adbDevices.FirstOrDefault(device => device.Serial == address);
+                if (adbDevice?.State is "unauthorized" or "offline")
+                    throw new AdbAuthorizationException("The selected ADB device is unauthorized or offline.");
+                if (adbDevice?.IsConnected != true)
                     throw new IOException($"ADB device '{address}' is unavailable.");
                 break;
             case TransportKind.BtRfcomm:
@@ -330,10 +408,16 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             throw new InvalidOperationException("Automatic SAS acceptance requires an in-memory ephemeral test session.");
     }
 
-    public void ConfirmSas(bool accept)
+    public void ConfirmSas(bool accept) => CompleteSas(null, accept);
+
+    public void ConfirmSas(Guid attemptId, bool accept) => CompleteSas(attemptId, accept);
+
+    private void CompleteSas(Guid? attemptId, bool accept)
     {
         lock (_sync)
-            _sas?.TrySetResult(accept);
+            if ((attemptId is null || _snapshot.SasAttemptId == attemptId) &&
+                _snapshot.SasExpiresAtTimestamp is long deadline && Stopwatch.GetTimestamp() < deadline)
+                _sas?.TrySetResult(accept);
     }
 
     public async Task SetOutputEndpointAsync(string? endpointId)
@@ -344,13 +428,27 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_silentSink)
                 return;
-            _renderer ??= new WasapiRenderer(_pump, status => Volatile.Write(ref _endpoint, status));
-            selection = _renderer.SelectAsync(endpointId);
+            _renderer ??= CreateS1Renderer();
+            selection = _s1Selection = _renderer.SelectAsync(endpointId);
+            Publish(s => s with { S1EndpointLost = null });
         }
-        await selection.ConfigureAwait(false);
+        try { await selection.ConfigureAwait(false); }
+        finally
+        {
+            lock (_sync)
+                if (ReferenceEquals(_s1Selection, selection))
+                    _s1Selection = null;
+        }
         PublishEndpoint();
         await ReconcilePcSpeakerMute().ConfigureAwait(false);
     }
+
+    public Task SwitchS1ToSystemDefaultAsync() => SetOutputEndpointAsync(null);
+
+    internal void UpdateS1EndpointStatus(EndpointStatus status) => Volatile.Write(ref _endpoint, status);
+
+    private WasapiRenderer CreateS1Renderer() => new(_pump, UpdateS1EndpointStatus,
+        disconnectBehavior: _audioSettings.ExplicitOutputDisconnectBehavior);
 
     public Task UpdateReceiverConfigAsync(MwReceiverConfig cfg) => Task.Run(() =>
     {
@@ -371,6 +469,32 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     public void SetLocalVolume(float gain, bool persist = false) => SetReceiverVolume(gain, persist, mic: false);
 
     public Task DisconnectAsync() => DisconnectAsync(null);
+
+    public Task<IReadOnlyList<PairedDevice>> ListPairedDevicesAsync() => Task.Run(_identity.ListPeers);
+
+    public async Task RevokePairedDeviceAsync(string fingerprint)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fingerprint);
+        Task? disconnect = null;
+        Task? revokedRun = null;
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            bool matches = _run is { IsCompleted: false } && (_activeConnection?.Fingerprint == fingerprint ||
+                _locator is not null && _identity.PinFor(_locator) == fingerprint);
+            _identity.RevokeFingerprint(fingerprint);
+            if (matches)
+            {
+                revokedRun = _run;
+                disconnect = DisconnectAsync();
+            }
+        }
+        if (disconnect is null) return;
+        await disconnect.ConfigureAwait(false);
+        lock (_sync)
+            if (!_disposed && ReferenceEquals(_run, revokedRun) && _snapshot.LinkState == LinkState.Disconnected)
+                Publish(s => s with { PairingState = PairingState.Revoked });
+    }
 
     private async Task DisconnectAsync(Task? expectedRun)
     {
@@ -429,7 +553,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                 {
                     if (_renderer is null)
                     {
-                        _renderer = new WasapiRenderer(_pump, status => Volatile.Write(ref _endpoint, status));
+                        _renderer = CreateS1Renderer();
                         setup = _renderer.SelectAsync(null);
                     }
                 }
@@ -473,7 +597,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _pump.ClearPeaks();
             Publish(s => s with
             {
-                LinkState = LinkState.Disconnected, PhoneMedia = StreamFlowState.Off, SasCode = null,
+                LinkState = LinkState.Disconnected, PhoneMedia = StreamFlowState.Off, SasCode = null, SasAttemptId = null,
+                SasExpiresAtTimestamp = null,
                 PhoneMic = StreamFlowState.Off,
                 PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent ?
                     PeerCaptureAuthState.NotRequested : s.PeerCaptureState,
@@ -487,13 +612,19 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         }
     }
 
-    private async Task<bool> ConfirmAsync(string code, bool autoAccept, CancellationToken ct)
+    private async Task<bool> ConfirmAsync(string code, bool autoAccept, CancellationTokenSource timeout, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        const int durationSeconds = 120;
+        long deadline = Stopwatch.GetTimestamp() + durationSeconds * Stopwatch.Frequency;
+        timeout.CancelAfter(TimeSpan.FromSeconds(durationSeconds));
+        var attemptId = Guid.NewGuid();
         var response = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
         {
             _sas = response;
-            Publish(s => s with { SasCode = code, PairingState = PairingState.PairingPending,
+            Publish(s => s with { SasCode = code, SasAttemptId = attemptId, SasExpiresAtTimestamp = deadline,
+                PairingState = PairingState.PairingPending,
                 StatusMessage = "Confirm that the phone shows the same SAS code" });
         }
         try { return autoAccept || await response.Task.WaitAsync(ct).ConfigureAwait(false); }
@@ -502,7 +633,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             lock (_sync)
             {
                 _sas = null;
-                Publish(s => s with { SasCode = null });
+                Publish(s => s with { SasCode = null, SasAttemptId = null, SasExpiresAtTimestamp = null });
             }
         }
     }
@@ -511,14 +642,22 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     {
         lock (_sync)
         {
+            if (_disposed || _s1Selection is { IsCompleted: false })
+                return;
             var status = Volatile.Read(ref _endpoint);
+            var loss = status.S1Loss;
+            bool lossChanged = !ReferenceEquals(loss, _snapshot.S1EndpointLost);
+            if (lossChanged && loss is not null && status.State == OutputEndpointState.EndpointMissing &&
+                _activeConnection is { Media.Receiving: true } connection)
+                BlockOutput(connection);
             bool recovered = status.State != OutputEndpointState.EndpointMissing && _snapshot.PhoneMedia == StreamFlowState.ErrorActionRequired;
             bool endpointChanged = _snapshot.OutputEndpointState != status.State || _snapshot.ActiveOutputEndpoint != status.Endpoint;
-            if (!recovered && !endpointChanged)
+            if (!lossChanged && !recovered && !endpointChanged)
                 return;
             Publish(s => s with
             {
                 OutputEndpointState = status.State, ActiveOutputEndpoint = status.Endpoint,
+                S1EndpointLost = loss,
                 PhoneMedia = recovered ? StreamFlowState.Off : s.PhoneMedia,
                 StatusMessage = recovered ? "输出设备已恢复" : status.Detail ?? s.StatusMessage
             });
@@ -534,6 +673,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             var previous = _snapshot;
             _snapshot = update(previous);
             var s = _snapshot;
+            PublishTrayState(previous, s);
             _telemetry.Transition("pairing", previous.PairingState, s.PairingState, s.StatusMessage);
             _telemetry.Transition("link", previous.LinkState, s.LinkState, s.StatusMessage);
             _telemetry.Transition("capture_auth", previous.PeerCaptureState, s.PeerCaptureState, s.StatusMessage);
@@ -544,6 +684,35 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _telemetry.Transition("phone_mic_flow", previous.PhoneMic, s.PhoneMic, s.StatusMessage);
             _telemetry.Transition("mic_auth", previous.PeerMicAuthState, s.PeerMicAuthState, s.StatusMessage);
         }
+    }
+
+    private bool _trayNotificationQueued;
+
+    private void PublishTrayState(SessionSnapshot previous, SessionSnapshot current)
+    {
+        if (_disposed || _trayNotificationQueued || TrayStateChanged is null ||
+            SessionTrayState.From(previous) == SessionTrayState.From(current))
+            return;
+        _trayNotificationQueued = true;
+        var delivered = SessionTrayState.From(previous);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            while (true)
+            {
+                SessionTrayState state;
+                lock (_sync)
+                {
+                    state = SessionTrayState.From(_snapshot);
+                    if (_disposed || state == delivered)
+                    {
+                        _trayNotificationQueued = false;
+                        return;
+                    }
+                }
+                TrayStateChanged?.Invoke(this, state);
+                delivered = state;
+            }
+        });
     }
 
     public async ValueTask DisposeAsync()
@@ -559,6 +728,8 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         try { await DisconnectAsync().ConfigureAwait(false); }
         finally
         {
+            if (_audioInventory is not null)
+                await _audioInventory.DisposeAsync().ConfigureAwait(false);
             if (reconciliation is not null)
                 await reconciliation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (_pcMuteController is not null)

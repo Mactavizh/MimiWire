@@ -3,7 +3,7 @@
 Build from this directory after loading the workspace environment.
 
 ```powershell
-. E:\Others\Workplace\Codex\MimiWire\scripts\env.ps1
+. ..\..\scripts\env.ps1
 .\gradlew.bat assembleDebug
 adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 ```

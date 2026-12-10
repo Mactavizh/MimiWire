@@ -1,9 +1,18 @@
 using System.Buffers.Binary;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 
 namespace MimiWire.Core.Protocol;
 
-internal sealed class PairingException(string message) : IOException(message);
+internal enum PairingFailure { Other, InvalidPairing, PhoneDeclined, PcDeclined, QrExpired, Busy, Incompatible }
+
+internal sealed class PairingException(string message, PairingFailure reason = PairingFailure.Other) : IOException(message)
+{
+    internal PairingFailure Reason { get; } = reason;
+}
+
+internal sealed class SasConnectionClosedException(Exception inner)
+    : EndOfStreamException("The phone closed the link while the PC was confirming the pairing code.", inner);
 
 internal sealed record HandshakeResult(FrameCodec Codec, ushort ServerUdpPort, string PeerFingerprint);
 
@@ -36,7 +45,7 @@ internal static class HandshakeClient
                 3 => "The phone rejected protocol version 2.",
                 4 => "The phone is busy.",
                 _ => "The phone returned an unknown handshake error."
-            });
+            }, hello[1] switch { 3 => PairingFailure.Incompatible, 4 => PairingFailure.Busy, _ => PairingFailure.Other });
         ushort udpPort = BinaryPrimitives.ReadUInt16LittleEndian(hello.AsSpan(164));
         if ((transport == TransportMode.StreamMultiplex) != (udpPort == 0))
             throw new PairingException("Invalid phone UDP port for the selected transport.");
@@ -68,7 +77,7 @@ internal static class HandshakeClient
                 2 => "The phone has no matching, active QR offer.",
                 5 => "The phone rejected the commitment opening.",
                 _ => "The phone returned an unknown handshake error."
-            });
+            }, auth[1] switch { 1 => PairingFailure.InvalidPairing, 2 => PairingFailure.QrExpired, _ => PairingFailure.Other });
 
         byte[] transcript = ProtocolCrypto.Transcript(mode, transport, udpPort, nonce, ephemeralPoint, identityPoint,
             hello.AsSpan(2, 32), phoneEphemeral, phoneIdentity, qrSecret.Span);
@@ -84,21 +93,20 @@ internal static class HandshakeClient
         catch (CryptographicException)
         {
             await WriteMessageAsync(stream, new byte[] { 5, 2 }, ct).ConfigureAwait(false);
-            throw new PairingException("The phone's identity signature or pinned fingerprint could not be verified.");
-        }
-
-        if (mode == PairingMode.Sas &&
-            !await confirmSas(ProtocolCrypto.SasCode(hash), ct).ConfigureAwait(false))
-        {
-            await WriteMessageAsync(stream, new byte[] { 5, 1 }, ct).ConfigureAwait(false);
-            throw new PairingException("SAS pairing was declined.");
+            throw new PairingException("The phone's identity signature or pinned fingerprint could not be verified.", PairingFailure.InvalidPairing);
         }
 
         byte[] finish = new byte[66];
         finish[0] = 5;
         ProtocolCrypto.Sign(identity, client: true, hash).CopyTo(finish, 2);
-        await WriteMessageAsync(stream, finish, ct).ConfigureAwait(false);
-        byte[] ready = await ReadReplyAsync(stream, 6, 2, ct).ConfigureAwait(false);
+        byte[] ready;
+        if (mode == PairingMode.Sas)
+            ready = await FinishSasAsync(stream, finish, ProtocolCrypto.SasCode(hash), confirmSas, ct).ConfigureAwait(false);
+        else
+        {
+            await WriteMessageAsync(stream, finish, ct).ConfigureAwait(false);
+            ready = await ReadReplyAsync(stream, 6, 2, ct).ConfigureAwait(false);
+        }
         if (ready[1] != 0)
             throw new PairingException(ready[1] switch
             {
@@ -106,6 +114,10 @@ internal static class HandshakeClient
                 2 => "SAS pairing was declined on the phone.",
                 3 => "The phone's QR offer expired or was replaced.",
                 _ => "The phone returned an unknown pairing decision."
+            }, ready[1] switch
+            {
+                1 => PairingFailure.InvalidPairing, 2 => PairingFailure.PhoneDeclined,
+                3 => PairingFailure.QrExpired, _ => PairingFailure.Other
             });
 
         byte[] secret = ProtocolCrypto.DeriveSharedSecret(ephemeral, phoneEphemeral);
@@ -120,6 +132,41 @@ internal static class HandshakeClient
             CryptographicOperations.ZeroMemory(secret);
             if (keys is not null)
                 CryptographicOperations.ZeroMemory(keys);
+        }
+    }
+
+    private static async Task<byte[]> FinishSasAsync(Stream stream, byte[] finish, string code,
+        Func<string, CancellationToken, Task<bool>> confirmSas, CancellationToken ct)
+    {
+        using var pending = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<bool> confirmation = confirmSas(code, pending.Token);
+        // The same read detects EOF during local confirmation and receives READY after FINISH.
+        Task<byte[]> ready = ReadReplyAsync(stream, 6, 2, pending.Token);
+        try
+        {
+            if (await Task.WhenAny(confirmation, ready).ConfigureAwait(false) == ready)
+            {
+                // Before FINISH, the phone can reject by closing the connection without a READY status.
+                try { await ready.ConfigureAwait(false); }
+                catch (IOException error) when (error is EndOfStreamException ||
+                    error.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionReset })
+                {
+                    throw new SasConnectionClosedException(error);
+                }
+                throw new PairingException("The phone sent READY before SAS confirmation.");
+            }
+            if (!await confirmation.ConfigureAwait(false))
+            {
+                await WriteMessageAsync(stream, new byte[] { 5, 1 }, ct).ConfigureAwait(false);
+                throw new PairingException("SAS pairing was declined.", PairingFailure.PcDeclined);
+            }
+            await WriteMessageAsync(stream, finish, ct).ConfigureAwait(false);
+            return await ready.ConfigureAwait(false);
+        }
+        finally
+        {
+            await pending.CancelAsync().ConfigureAwait(false);
+            await Task.WhenAll(confirmation, ready).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 

@@ -6,42 +6,66 @@ using static MimiWire.Core.Audio.WasapiInterop;
 namespace MimiWire.Core.Audio;
 
 [GeneratedComClass]
-internal sealed unsafe partial class DefaultRenderNotification(Action defaultChanged, Action endpointsChanged) : IMMNotificationClient
+internal sealed unsafe partial class DefaultRenderNotification(Action defaultChanged, Action endpointsChanged,
+    Action<string, bool> endpointInventoryChanged, Action<AudioDeviceInventoryChange> defaultInventoryChanged) : IMMNotificationClient
 {
     public int OnDeviceStateChanged(char* id, uint state)
     {
         if (state == Active)
             endpointsChanged();
+        endpointInventoryChanged(new string(id), false);
         return 0;
     }
 
     public int OnDeviceAdded(char* id)
     {
         endpointsChanged();
+        endpointInventoryChanged(new string(id), false);
         return 0;
     }
 
-    public int OnDeviceRemoved(char* id) => 0;
-    public int OnPropertyValueChanged(char* id, PropertyKey key) => 0;
+    public int OnDeviceRemoved(char* id)
+    {
+        endpointInventoryChanged(new string(id), true);
+        return 0;
+    }
+
+    public int OnPropertyValueChanged(char* id, PropertyKey key)
+    {
+        endpointInventoryChanged(new string(id), false);
+        return 0;
+    }
 
     public int OnDefaultDeviceChanged(int flow, int role, char* id)
     {
         if (flow == Render && role == Multimedia)
             defaultChanged();
+        defaultInventoryChanged(InventoryKind(flow));
         return 0;
     }
+
+    internal static AudioDeviceInventoryChange InventoryKind(int flow) => flow switch
+    {
+        Render => AudioDeviceInventoryChange.Render,
+        Capture => AudioDeviceInventoryChange.Capture,
+        _ => AudioDeviceInventoryChange.All
+    };
 }
 
 internal sealed unsafe class WasapiEndpointMuteBackend : IEndpointMuteBackend
 {
     private readonly object _gate = new();
     private readonly BlockingCollection<Action<IMMDeviceEnumerator?, bool>> _requests = new();
+    private readonly Dictionary<string, AudioDeviceInventoryChange> _endpointKinds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Thread _thread;
     private bool _disposed;
     private volatile bool _ready;
 
-    internal WasapiEndpointMuteBackend()
+    private readonly Action<AudioDeviceInventoryChange>? _inventoryChanged;
+
+    internal WasapiEndpointMuteBackend(Action<AudioDeviceInventoryChange>? inventoryChanged = null)
     {
+        _inventoryChanged = inventoryChanged;
         _thread = new Thread(Run) { IsBackground = true, Name = "MimiWire WASAPI endpoint mute" };
         _thread.SetApartmentState(ApartmentState.MTA);
         _thread.Start();
@@ -51,6 +75,70 @@ internal sealed unsafe class WasapiEndpointMuteBackend : IEndpointMuteBackend
 
     public event Action? DefaultRenderEndpointChanged;
     public event Action? EndpointsChanged;
+
+    private void QueueInventoryChange(string id, bool removed)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _inventoryChanged is null)
+                return;
+            _requests.Add((enumerator, _) =>
+            {
+                if (!_endpointKinds.TryGetValue(id, out var kind))
+                    kind = FindInventoryKind(enumerator, id);
+                if (removed)
+                    _endpointKinds.Remove(id);
+                else if (kind != AudioDeviceInventoryChange.All)
+                    _endpointKinds[id] = kind;
+                _inventoryChanged(kind);
+            });
+        }
+    }
+
+    private static AudioDeviceInventoryChange FindInventoryKind(IMMDeviceEnumerator? enumerator, string id)
+    {
+        if (enumerator is null)
+            return AudioDeviceInventoryChange.All;
+        fixed (char* name = id)
+        {
+            if (enumerator.GetDevice(name, out nint pointer) < 0)
+                return AudioDeviceInventoryChange.All;
+            try
+            {
+                Guid iid = typeof(IMMEndpoint).GUID;
+                if (Marshal.QueryInterface(pointer, in iid, out nint endpointPointer) < 0)
+                    return AudioDeviceInventoryChange.All;
+                var endpoint = Wrap<IMMEndpoint>(endpointPointer);
+                try { return endpoint.GetDataFlow(out int flow) >= 0 ? DefaultRenderNotification.InventoryKind(flow) : AudioDeviceInventoryChange.All; }
+                finally { Release(endpoint); }
+            }
+            catch (COMException) { return AudioDeviceInventoryChange.All; }
+            finally { Marshal.Release(pointer); }
+        }
+    }
+
+    private void RememberEndpointKinds(IMMDeviceEnumerator enumerator, int flow)
+    {
+        const uint allDeviceStates = 0xF;
+        if (enumerator.EnumAudioEndpoints(flow, allDeviceStates, out nint devices) < 0)
+            return;
+        var collection = Wrap<IMMDeviceCollection>(devices);
+        try
+        {
+            if (collection.GetCount(out uint count) < 0)
+                return;
+            for (uint i = 0; i < count; i++)
+            {
+                if (collection.Item(i, out nint pointer) < 0)
+                    continue;
+                var device = Wrap<IMMDevice>(pointer);
+                try { _endpointKinds[EndpointId(device)] = DefaultRenderNotification.InventoryKind(flow); }
+                catch (COMException) { }
+                finally { Release(device); }
+            }
+        }
+        finally { Release(collection); }
+    }
 
     public string? GetDefaultMultimediaRenderEndpointId() => Invoke<string?>((enumerator, _) =>
     {
@@ -149,7 +237,8 @@ internal sealed unsafe class WasapiEndpointMuteBackend : IEndpointMuteBackend
                     {
                         var notification = new DefaultRenderNotification(
                             () => DefaultRenderEndpointChanged?.Invoke(),
-                            () => EndpointsChanged?.Invoke());
+                            () => EndpointsChanged?.Invoke(), QueueInventoryChange,
+                            change => _inventoryChanged?.Invoke(change));
                         unknown = Wrappers.GetOrCreateComInterfaceForObject(notification, CreateComInterfaceFlags.None);
                     }
                     if (notify == 0)
@@ -162,6 +251,15 @@ internal sealed unsafe class WasapiEndpointMuteBackend : IEndpointMuteBackend
                 catch (COMException)
                 {
                     registered = false;
+                }
+                if (registered && _inventoryChanged is not null)
+                {
+                    try
+                    {
+                        RememberEndpointKinds(enumerator, Render);
+                        RememberEndpointKinds(enumerator, Capture);
+                    }
+                    catch (COMException) { }
                 }
             }
             _ready = enumerator is not null && registered;

@@ -13,13 +13,13 @@ internal static partial class Program
 {
     private static void CheckRndisDetection()
     {
-        var gateway = IPAddress.Parse("192.168.42.129");
-        var localIp = IPAddress.Parse("192.168.42.20");
+        var gateway = IPAddress.Parse("192.0.2.1");
+        var localIp = IPAddress.Parse("192.0.2.20");
         var phone = new AdapterSnapshot("Ethernet 5", "Android Remote NDIS", OperationalStatus.Up,
             NetworkInterfaceType.Ethernet, [IPAddress.IPv6Loopback, IPAddress.Loopback, IPAddress.Parse("169.254.1.2"), localIp],
-            [IPAddress.Parse("fe80::1"), gateway, IPAddress.Parse("192.168.42.254")], 20, IsBestRoute: true);
+            [IPAddress.Parse("fe80::1"), gateway, IPAddress.Parse("192.0.2.254")], 20, IsBestRoute: true);
         var wifi = new AdapterSnapshot("Wi-Fi", "Wireless Adapter", OperationalStatus.Up, NetworkInterfaceType.Wireless80211,
-            [IPAddress.Parse("192.168.1.9")], [IPAddress.Parse("192.168.1.1")], 10, IsBestRoute: false);
+            [IPAddress.Parse("198.51.100.9")], [IPAddress.Parse("198.51.100.1")], 10, IsBestRoute: false);
 
         var winner = RndisDetector.Analyze([phone, wifi]).Single();
         Equal("Ethernet 5", winner.AdapterName, "RNDIS adapter name");
@@ -84,18 +84,18 @@ internal static partial class Program
         try
         {
             var store = new IdentityStore(identityPath);
-            store.Pin("rndis:phone.local:49162", "rndis-fingerprint");
-            store.Pin("lan:phone.local:49162", "lan-fingerprint");
-            store.Pin("rndis:phone.local:49160", "other-phone-fingerprint");
+            store.Pin("rndis:phone.example:49162", "rndis-fingerprint");
+            store.Pin("lan:phone.example:49162", "lan-fingerprint");
+            store.Pin("rndis:phone.example:49160", "other-phone-fingerprint");
             await using (var session = new MimiWireClientSession(identityPath, telemetryPath, silentSink: true))
             {
-                Check(session.HasSavedPairing(TransportKind.UsbRndis, " PHONE.Local ", port), "normalized RNDIS locator");
-                Check(!session.HasSavedPairing(TransportKind.UsbRndis, "PHONE.Local", port + 1), "RNDIS locator includes port");
-                await session.RevokePairingAsync(TransportKind.UsbRndis, " PHONE.Local ", port);
-                Check(!session.HasSavedPairing(TransportKind.UsbRndis, "phone.local", port) &&
-                    store.PinFor("rndis:phone.local:49162") is null, "RNDIS pairing was revoked from the store");
-                Check(session.HasSavedPairing(TransportKind.LanUdp, "phone.local", port) &&
-                    session.HasSavedPairing(TransportKind.UsbRndis, "phone.local"), "distinct locators remain paired");
+                Check(session.HasSavedPairing(TransportKind.UsbRndis, " PHONE.Example ", port), "normalized RNDIS locator");
+                Check(!session.HasSavedPairing(TransportKind.UsbRndis, "PHONE.Example", port + 1), "RNDIS locator includes port");
+                await session.RevokePairingAsync(TransportKind.UsbRndis, " PHONE.Example ", port);
+                Check(!session.HasSavedPairing(TransportKind.UsbRndis, "phone.example", port) &&
+                    store.PinFor("rndis:phone.example:49162") is null, "RNDIS pairing was revoked from the store");
+                Check(session.HasSavedPairing(TransportKind.LanUdp, "phone.example", port) &&
+                    session.HasSavedPairing(TransportKind.UsbRndis, "phone.example"), "distinct locators remain paired");
             }
 
             using (var writer = new JsonlTelemetryWriter(telemetryPath))
@@ -154,6 +154,7 @@ internal static partial class Program
                 await ReplyPongAsync(udp, codec, probe.RemoteEndPoint, ping, ct);
                 await connecting;
                 Check(session.HasSavedPairing(TransportKind.UsbRndis, "127.0.0.1", port), "RNDIS QR pin");
+                await session.SetVirtualMicEndpointAsync("test-cable");
                 await session.StartPhoneMicAsync(ct: ct);
                 var request = await ReadControlAsync(stream, codec, "stream_request", 3, ct);
                 Check(request.GetProperty("enabled").GetBoolean(), "mic requested before RNDIS connection dropped");

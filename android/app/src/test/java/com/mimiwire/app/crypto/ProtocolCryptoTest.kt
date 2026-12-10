@@ -1,5 +1,11 @@
 package com.mimiwire.app.crypto
 
+import com.mimiwire.app.net.MimiWireServer
+import com.mimiwire.app.net.PeerConnection
+import com.mimiwire.app.net.TcpPeerConnection
+import com.mimiwire.app.net.authenticatedDeviceModel
+import com.mimiwire.app.net.discoveryDeviceModel
+import com.mimiwire.app.service.Dashboard
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.junit.Assert.assertArrayEquals
@@ -9,17 +15,26 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterOutputStream
+import java.io.IOException
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.math.BigInteger
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.security.KeyFactory
 import java.security.spec.ECPrivateKeySpec
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -27,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.AEADBadTagException
 
 class ProtocolCryptoTest {
+    @get:Rule val temporaryFolder = TemporaryFolder()
     private val root = File(checkNotNull(System.getProperty("mimiwire.vectors"))).reader().use {
         JsonParser.parseReader(it).asJsonObject
     }
@@ -273,6 +289,192 @@ class ProtocolCryptoTest {
         assertNull(exchange(store, qr, peer, mode = 1, qrSecret = secret, authError = 2))
     }
 
+    @Test(timeout = 8_000)
+    fun phoneCanRejectSasBeforeClientFinishAndReleaseSlotImmediately() {
+        checkSasRejection(pcConfirmsFirst = false)
+    }
+
+    @Test(timeout = 8_000)
+    fun phoneRejectingAfterVerifiedClientFinishSendsRejectSasBeforeClose() {
+        checkSasRejection(pcConfirmsFirst = true)
+    }
+
+    @Test(timeout = 8_000)
+    fun blockedRfcommFinalFlushExpiresAndOldReaderCannotReleaseReplacement() {
+        checkSasRejection(pcConfirmsFirst = true, blockFinalFlush = true)
+    }
+
+    private fun checkSasRejection(pcConfirmsFirst: Boolean, blockFinalFlush: Boolean = false) {
+        val directory = temporaryFolder.newFolder().toPath()
+        val store = FileIdentityStore(directory)
+        val challenge = AtomicReference<SasChallenge?>()
+        val challengeOffered = CountDownLatch(1)
+        val waitingForPhone = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
+        val flushBlocked = CountDownLatch(1)
+        val closedDuringFlush = CountDownLatch(1)
+        val releaseOldReader = CountDownLatch(1)
+        val oldReader = AtomicReference<Thread>()
+        val clock = AtomicLong(10_000)
+        val loopback = InetAddress.getLoopbackAddress()
+        MimiWireServer(store, QrPairing(), "test-phone", "test",
+            onLink = { if (it.state == "Disconnected") disconnected.countDown() },
+            onBluetoothListening = {},
+            onSas = {
+                challenge.set(it)
+                if (it != null) challengeOffered.countDown()
+            },
+            onLanStreaming = {},
+            onFailure = { error(it) },
+            onPeerStreamStop = { _, _, _ -> },
+            authorizeSas = { true },
+            onMicRequest = { _, _, _ -> },
+            onPlaybackChanged = {},
+            onRootPlaybackRequested = {},
+            selectedPreset = { null },
+            elapsedMs = {
+                if (challenge.get()?.awaitingLocalDecision == true) waitingForPhone.countDown()
+                clock.get()
+            },
+        ).use { server ->
+            DatagramSocket(0, loopback).use { audio ->
+                ServerSocket(0, 3, loopback).use { listener ->
+                    Socket(loopback, listener.localPort).use { client ->
+                        client.soTimeout = 2_000
+                        listener.accept().use { accepted ->
+                            val peer = TcpPeerConnection(accepted)
+                            server.acceptPeer(object : PeerConnection by peer {
+                                override val isBluetooth get() = blockFinalFlush
+                                override fun setReadTimeout(ms: Int) {
+                                    if (!blockFinalFlush) peer.setReadTimeout(ms)
+                                }
+                                override fun close() {
+                                    peer.close()
+                                    closedDuringFlush.countDown()
+                                }
+                                override val outputStream = object : FilterOutputStream(peer.outputStream.buffered()) {
+                                    private var flushes = 0
+                                    override fun flush() {
+                                        if (blockFinalFlush && ++flushes == 3) {
+                                            oldReader.set(Thread.currentThread())
+                                            flushBlocked.countDown()
+                                            check(closedDuringFlush.await(3, TimeUnit.SECONDS))
+                                            check(releaseOldReader.await(3, TimeUnit.SECONDS))
+                                            throw IOException("Peer closed during RFCOMM flush")
+                                        }
+                                        super.flush()
+                                    }
+                                }
+                            }, audio)
+                            val nonce = ByteArray(32)
+                            val eph = ProtocolCrypto.exportPoint(ProtocolCrypto.generateKey().public)
+                            val identity = ProtocolCrypto.generateKey()
+                            val id = ProtocolCrypto.exportPoint(identity.public)
+                            val output = client.getOutputStream()
+                            val input = client.getInputStream()
+                            HandshakeServer.writeMessage(output,
+                                byteArrayOf(1, 2, 2, 0) + ProtocolCrypto.clientCommit(2, 0, nonce, eph, id))
+                            val hello = HandshakeServer.readMessage(input, 166)
+                            HandshakeServer.writeMessage(output, byteArrayOf(3) + nonce + eph + id)
+                            val auth = HandshakeServer.readMessage(input, 66)
+                            assertEquals(0, auth.u8(1))
+                            assertTrue(challengeOffered.await(2, TimeUnit.SECONDS))
+                            val current = checkNotNull(challenge.get())
+                            if (pcConfirmsFirst) {
+                                val transcript = ProtocolCrypto.transcript(2, 0, hello.le16(164), nonce, eph, id,
+                                    hello.copyOfRange(2, 34), hello.copyOfRange(34, 99), hello.copyOfRange(99, 164), ByteArray(0))
+                                val signature = ProtocolCrypto.sign(identity.private, false, ProtocolCrypto.sha256(transcript))
+                                HandshakeServer.writeMessage(output, byteArrayOf(5, 0) + signature)
+                                assertTrue(waitingForPhone.await(2, TimeUnit.SECONDS))
+                            }
+                            assertFalse(server.resolveSasAttempt("old-attempt", accepted = false))
+                            assertFalse(peer.isClosed)
+                            assertTrue(server.resolveSasAttempt(current.attemptId, accepted = false))
+                            if (blockFinalFlush) {
+                                assertTrue(flushBlocked.await(2, TimeUnit.SECONDS))
+                                clock.addAndGet(4_999)
+                                server.expireHandshake()
+                                assertFalse(peer.isClosed)
+                                assertEquals(current.attemptId, challenge.get()?.attemptId)
+                                clock.incrementAndGet()
+                                server.expireHandshake()
+                                assertTrue(peer.isClosed)
+                            } else if (pcConfirmsFirst) {
+                                assertArrayEquals(byteArrayOf(6, 2), HandshakeServer.readMessage(input, 2))
+                            } else {
+                                assertTrue(peer.isClosed)
+                                assertEquals(0L, disconnected.count)
+                            }
+                            assertEquals(-1, input.read())
+                            assertTrue(disconnected.await(2, TimeUnit.SECONDS))
+                            assertNull(challenge.get())
+                            assertFalse(FileIdentityStore(directory).isPaired(ProtocolCrypto.fingerprint(id)))
+                        }
+                        Socket(loopback, listener.localPort).use { retry ->
+                            retry.soTimeout = 2_000
+                            listener.accept().use { accepted ->
+                                server.acceptPeer(TcpPeerConnection(accepted), audio)
+                                if (blockFinalFlush) {
+                                    releaseOldReader.countDown()
+                                    val reader = checkNotNull(oldReader.get())
+                                    reader.join(2_000)
+                                    assertFalse(reader.isAlive)
+                                    Socket(loopback, listener.localPort).use { extra ->
+                                        extra.soTimeout = 2_000
+                                        server.acceptPeer(TcpPeerConnection(listener.accept()), audio)
+                                        assertArrayEquals(byteArrayOf(2, 4), HandshakeServer.readMessage(extra.getInputStream(), 2))
+                                    }
+                                }
+                                HandshakeServer.writeMessage(retry.getOutputStream(), byteArrayOf(1, 1))
+                                assertArrayEquals(byteArrayOf(2, 3), HandshakeServer.readMessage(retry.getInputStream(), 2))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun discoveryPublishesOnlySanitizedHardwareModel() {
+        val model = authenticatedDeviceModel(" Pixel 10 ", "frankel", "Google")
+        assertEquals("Pixel 10", model)
+        assertEquals("frankel", authenticatedDeviceModel("unknown", "frankel", "Google"))
+        assertEquals("Android", authenticatedDeviceModel(null, " ", "UNKNOWN"))
+        assertEquals("Pixel 10", discoveryDeviceModel(" Pixel 10\u200B "))
+        assertEquals("MimiPhone 14 (MW-100)", discoveryDeviceModel("MimiPhone 14 (MW-100)\n"))
+        assertEquals("MimiWire Android", discoveryDeviceModel("UNKNOWN"))
+        assertEquals("MimiWire Android", discoveryDeviceModel(null))
+    }
+
+    @Test(timeout = 15_000)
+    fun revokingOneAuthenticatedFingerprintLeavesOtherComputerWithSameNamePaired() {
+        val directory = temporaryFolder.newFolder().toPath()
+        val first = ProtocolCrypto.generateKey()
+        val second = ProtocolCrypto.generateKey()
+        val qr = QrPairing()
+        val initial = FileIdentityStore(directory)
+        val firstAuth = checkNotNull(exchange(initial, qr, first, mode = 2))
+        val secondAuth = checkNotNull(exchange(initial, qr, second, mode = 2))
+        assertEquals(ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(first.public)), firstAuth.fingerprint)
+        assertEquals(ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(second.public)), secondAuth.fingerprint)
+        val reloaded = FileIdentityStore(directory)
+        assertEquals(setOf(PeerRecord(firstAuth.fingerprint, null, 0), PeerRecord(secondAuth.fingerprint, null, 0)),
+            reloaded.pairedPeers().toSet())
+        reloaded.recordConnection(firstAuth.fingerprint, "共享设备名", 100)
+        reloaded.recordConnection(secondAuth.fingerprint, "共享设备名", 200)
+        reloaded.recordConnection("unknown fingerprint", "共享设备名", 300)
+        assertEquals(listOf(secondAuth.fingerprint, firstAuth.fingerprint), reloaded.pairedPeers().map { it.fingerprint })
+        assertTrue(reloaded.revokePeer(firstAuth.fingerprint))
+        assertFalse(reloaded.revokePeer("共享设备名"))
+        val afterRevoke = FileIdentityStore(directory)
+        assertEquals(listOf(PeerRecord(secondAuth.fingerprint, "共享设备名", 200)), afterRevoke.pairedPeers())
+        assertNull(exchange(afterRevoke, qr, first, mode = 0, authError = 1))
+        assertNotNull(exchange(afterRevoke, qr, second, mode = 0))
+        afterRevoke.forgetPeers()
+        assertTrue(FileIdentityStore(directory).pairedPeers().isEmpty())
+    }
+
     @Test(timeout = 15_000)
     fun qrExpiryAndReplacementRejectBeforePinAndReady() {
         val now = AtomicLong()
@@ -284,7 +486,7 @@ class ProtocolCryptoTest {
         try {
             assertTrue(qr.armJson(qrJson(fingerprint, secret)))
             assertNull(exchange(store, qr, peer, 1, qrSecret = secret, qrExpired = true,
-                beforeFinish = { now.addAndGet(TimeUnit.SECONDS.toNanos(120)) }))
+                beforeFinish = { now.addAndGet(120_000L) }))
             assertFalse(store.isPaired(fingerprint))
             assertTrue(qr.armJson(qrJson(fingerprint, secret)))
             val replacement = ByteArray(32) { 17 }
@@ -339,6 +541,56 @@ class ProtocolCryptoTest {
     }
 
     @Test
+    fun qrV2AcceptsOnlyIpv4AndIpv6LiteralsInEveryArrayEntry() {
+        val qr = QrPairing()
+        val fingerprint = handshake.string("qr_fingerprint_b64")
+        val json = qrJson(fingerprint, ByteArray(32))
+        try {
+            val valid = listOf("0.0.0.0", "255.255.255.255", "::", "::1", "2001:db8::1",
+                "2001:DB8:0:0:0:0:0:1", "::ffff:192.0.2.1", "fe80::abcd%12")
+            val arrayEntries = valid.joinToString { "\"$it\"" }
+            assertTrue(qr.armJson(json.replace("\"127.0.0.1\"", arrayEntries)))
+            val invalid = listOf("localhost", "pc.example.org", "not an IP", "", " 127.0.0.1", "127.1",
+                "256.1.1.1", "01.2.3.4", "127.0.0.1:49160", "[::1]", "2001:::1", "1::2::3",
+                "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::", "::ffff:192.0.2.999",
+                "192.0.2.1::", "fe80::1%not-an-id")
+            for (ip in invalid) {
+                assertFalse(ip, qr.armJson(json.replace("\"127.0.0.1\"", "\"127.0.0.1\",\"$ip\"")))
+            }
+        } finally {
+            qr.clear()
+        }
+    }
+
+    @Test
+    fun dashboardDeadlineFollowsRealQrOfferReplacementConsumptionExpiryAndClear() {
+        var now = 3_000L
+        var dashboard = Dashboard()
+        val qr = QrPairing({ now }) { deadline -> dashboard = dashboard.copy(qrOfferExpiresAtElapsedMs = deadline) }
+        val fingerprint = handshake.string("qr_fingerprint_b64")
+        val json = qrJson(fingerprint, ByteArray(32))
+        try {
+            val first = checkNotNull(qr.armJsonReturningOffer(json))
+            assertEquals(123_000L, dashboard.qrOfferExpiresAtElapsedMs)
+            now += 37_000L
+            val current = checkNotNull(qr.armJsonReturningOffer(json))
+            qr.cancel(first)
+            assertEquals(160_000L, dashboard.qrOfferExpiresAtElapsedMs)
+            assertTrue(qr.consume(current) {})
+            assertNull(dashboard.qrOfferExpiresAtElapsedMs)
+            assertTrue(qr.armJson(json))
+            now += 120_000L
+            assertNull(qr.match(fingerprint, ByteArray(32)))
+            assertNull(dashboard.qrOfferExpiresAtElapsedMs)
+            assertTrue(qr.armJson(json))
+            qr.clear()
+            assertNull(dashboard.qrOfferExpiresAtElapsedMs)
+        } finally {
+            qr.clear()
+        }
+    }
+
+    @Test
     fun commitmentMismatchAndLegacyVersionProduceGoldenErrors() {
         val store = MemoryStore()
         val server = HandshakeServer(store, QrPairing(), 49161,
@@ -359,7 +611,7 @@ class ProtocolCryptoTest {
     }
 
     private fun exchange(
-        store: MemoryStore, qr: QrPairing, identity: java.security.KeyPair, mode: Int,
+        store: IdentityStore, qr: QrPairing, identity: java.security.KeyPair, mode: Int,
         qrSecret: ByteArray = ByteArray(0), acceptSas: Boolean = true, authError: Int? = null,
         allowSas: Boolean = true, wrongQrSecret: Boolean = false, badSignature: Boolean = false,
         qrExpired: Boolean = false, beforeFinish: () -> Unit = {},

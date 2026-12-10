@@ -49,6 +49,13 @@ internal partial interface IMMDeviceCollection
 }
 
 [GeneratedComInterface]
+[Guid("1BE09788-6894-4089-8586-9A2A6C265AC5")]
+internal partial interface IMMEndpoint
+{
+    [PreserveSig] int GetDataFlow(out int flow);
+}
+
+[GeneratedComInterface]
 [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
 internal partial interface IMMDevice
 {
@@ -207,10 +214,13 @@ internal static unsafe partial class WasapiInterop
     internal static partial uint WaitForMultipleObjects(uint count, nint* handles, int waitAll, uint timeout);
 
     internal static IMMDeviceEnumerator CreateEnumerator()
+        => CreateComInstance<IMMDeviceEnumerator>(EnumeratorClass);
+
+    internal static T CreateComInstance<T>(Guid clsid) where T : class
     {
-        Guid iid = typeof(IMMDeviceEnumerator).GUID;
-        Check(CoCreateInstance(in EnumeratorClass, 0, InProc, in iid, out nint instance));
-        return Wrap<IMMDeviceEnumerator>(instance);
+        Guid iid = typeof(T).GUID;
+        Check(CoCreateInstance(in clsid, 0, InProc, in iid, out nint instance));
+        return Wrap<T>(instance);
     }
 
     internal static string EndpointId(IMMDevice device)
@@ -220,16 +230,21 @@ internal static unsafe partial class WasapiInterop
         finally { Marshal.FreeCoTaskMem(id); }
     }
 
-    internal static string FriendlyName(IMMDevice device, string id)
+    internal static string FriendlyName(IMMDevice device, string id) =>
+        ReadDeviceString(device, new(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14)) ?? id;
+
+    internal static string? AdapterName(IMMDevice device) =>
+        ReadDeviceString(device, new(new Guid("026E516E-B814-414B-83CD-856D6FEF4822"), 2));
+
+    private static string? ReadDeviceString(IMMDevice device, PropertyKey key)
     {
         Check(device.OpenPropertyStore(0, out nint properties));
         var store = Wrap<IPropertyStore>(properties);
         PropVariant value = default;
         try
         {
-            var key = new PropertyKey(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14);
             Check(store.GetValue(in key, out value));
-            return value.Type == 31 ? Marshal.PtrToStringUni(value.String) ?? id : id;
+            return value.Type == 31 ? Marshal.PtrToStringUni(value.String) : null;
         }
         finally
         {

@@ -14,6 +14,23 @@ public sealed record CustomAudioProfile(string Codec = "opus", string OpusApp = 
     int BitrateKbps = 160, int RedDepthUdp = 1, string BufferMode = "adaptive", int TargetBufMs = 40,
     int MaxBufMs = 120, float GainDb = 0, bool LimiterEnabled = true);
 
+[JsonConverter(typeof(JsonStringEnumConverter<ThemeMode>))]
+public enum ThemeMode { System, Light, Dark }
+[JsonConverter(typeof(JsonStringEnumConverter<AccentMode>))]
+public enum AccentMode { System, Iris, Bay, Teal, Coral }
+[JsonConverter(typeof(JsonStringEnumConverter<DarkContrastMode>))]
+public enum DarkContrastMode { Default, Enhanced, Soft }
+[JsonConverter(typeof(JsonStringEnumConverter<WindowBackdropMode>))]
+public enum WindowBackdropMode { Mica, Acrylic, FrostedGlass, Solid }
+[JsonConverter(typeof(JsonStringEnumConverter<MotionStyle>))]
+public enum MotionStyle { Playful, Standard, Off }
+[JsonConverter(typeof(JsonStringEnumConverter<CardCornerRadiusMode>))]
+public enum CardCornerRadiusMode { Sharp, Default, Rounded }
+[JsonConverter(typeof(JsonStringEnumConverter<CloseBehavior>))]
+public enum CloseBehavior { MinimizeToTray, Exit }
+[JsonConverter(typeof(JsonStringEnumConverter<ExplicitOutputDisconnectBehavior>))]
+public enum ExplicitOutputDisconnectBehavior { Stop, FallbackToSystemDefault }
+
 public sealed record AudioSettings
 {
     [JsonPropertyName("v")]
@@ -24,6 +41,16 @@ public sealed record AudioSettings
     public float PhoneMediaVolume { get; init; } = 1.0f;
     public float PhoneMicVolume { get; init; } = 1.0f;
     public bool MutePcSpeakersWhenStreaming { get; init; } = false;
+    public ThemeMode ThemeMode { get; init; } = ThemeMode.System;
+    public AccentMode AccentMode { get; init; } = AccentMode.Iris;
+    public DarkContrastMode DarkContrastMode { get; init; } = DarkContrastMode.Soft;
+    public WindowBackdropMode WindowBackdropMode { get; init; } = WindowBackdropMode.Acrylic;
+    public MotionStyle MotionStyle { get; init; } = MotionStyle.Playful;
+    public CardCornerRadiusMode CardCornerRadiusMode { get; init; } = CardCornerRadiusMode.Rounded;
+    public bool ShowBrandDecoration { get; init; } = true;
+    public CloseBehavior CloseBehavior { get; init; }
+    public bool OnboardingCompleted { get; init; }
+    public ExplicitOutputDisconnectBehavior ExplicitOutputDisconnectBehavior { get; init; }
 }
 
 public sealed record AudioStreamConfig(string Codec, int FrameMs, int BitrateKbps, int RedDepth, string Mode,
@@ -107,7 +134,7 @@ public static class AudioPresets
         return config;
     }
 
-    internal static AudioStreamConfig ResolveForTransport(AudioSettings settings, TransportKind transport)
+    public static AudioStreamConfig ResolveForTransport(AudioSettings settings, TransportKind transport)
     {
         Validate(settings);
         return ResolveValidated(transport == TransportKind.BtRfcomm && IsPcmProfile(settings)
@@ -118,12 +145,17 @@ public static class AudioPresets
     private static bool IsPcmProfile(AudioSettings settings) => settings.ActivePreset == "uncompressed_pcm" ||
         settings.ActivePreset == "custom" && settings.Custom.Codec == "pcm16";
 
-    internal static void Validate(AudioSettings settings)
+    public static void Validate(AudioSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (settings.Version != 1 || settings.ActivePreset is null ||
             settings.ActivePreset != "custom" && !All.ContainsKey(settings.ActivePreset))
             throw new ArgumentException("Unknown settings version or preset.", nameof(settings));
+        if (!Enum.IsDefined(settings.ThemeMode) || !Enum.IsDefined(settings.AccentMode) ||
+            !Enum.IsDefined(settings.DarkContrastMode) || !Enum.IsDefined(settings.WindowBackdropMode) ||
+            !Enum.IsDefined(settings.MotionStyle) || !Enum.IsDefined(settings.CardCornerRadiusMode) ||
+            !Enum.IsDefined(settings.CloseBehavior) || !Enum.IsDefined(settings.ExplicitOutputDisconnectBehavior))
+            throw new ArgumentException("Unknown UI or output preference.", nameof(settings));
         if (!float.IsFinite(settings.PhoneMediaVolume) || settings.PhoneMediaVolume is < 0f or > 2f ||
             !float.IsFinite(settings.PhoneMicVolume) || settings.PhoneMicVolume is < 0f or > 2f)
             throw new ArgumentException("Receiver volumes must be between 0 and 2.", nameof(settings));

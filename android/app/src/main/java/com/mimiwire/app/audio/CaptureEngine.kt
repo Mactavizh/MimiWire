@@ -45,6 +45,7 @@ internal class CaptureEngine(
     private val server: MimiWireServer,
     val meter: CaptureMeter,
     private val streamId: Int = 1,
+    private val mayOpen: () -> Boolean = { true },
     private val onStarted: () -> Unit,
     private val onError: (String) -> Unit,
 ) : AutoCloseable {
@@ -64,7 +65,7 @@ internal class CaptureEngine(
         var timestamp = 0L
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            if (!active.get()) return
+            if (!active.get() || !mayOpen()) return
             source.open()
             if (active.get()) onStarted()
             while (active.get()) {
@@ -124,7 +125,7 @@ internal class CaptureEngine(
                             val replacement = StreamFormat(proposed, (format.epoch + 1) and 255)
                             val next = runCatching { newEncoder(current, replacement) }.getOrNull()
                             if (next == null) {
-                                current.rejectConfig()
+                                current.rejectConfig(proposed)
                             } else {
                                 encoder.close()
                                 encoder = next
@@ -136,7 +137,7 @@ internal class CaptureEngine(
                             format = format.copy(config = proposed)
                             current.acknowledge(format)
                         } else {
-                            current.rejectConfig()
+                            current.rejectConfig(proposed)
                         }
                     }
                 }
@@ -193,10 +194,14 @@ internal class CaptureEngine(
         }
     }
 
-    override fun close() {
+    fun stop() {
         active.set(false)
         LockSupport.unpark(processor)
         LockSupport.unpark(producer)
+    }
+
+    override fun close() {
+        stop()
         runCatching { source.requestStop() }
         joinWorkers(producer, processor)
     }

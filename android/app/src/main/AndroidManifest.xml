@@ -19,7 +19,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application android:label="MimiWire" android:icon="@drawable/ic_mimiwire" android:allowAudioPlaybackCapture="true"
-        android:allowBackup="false" android:theme="@style/Theme.MimiWire">
+        android:allowBackup="false" android:enableOnBackInvokedCallback="true" android:theme="@style/Theme.MimiWire">
         <activity android:name=".ui.MainActivity" android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>

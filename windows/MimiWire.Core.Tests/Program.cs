@@ -26,6 +26,8 @@ internal static partial class Program
             CheckSoftClipAndGain();
             await CheckAudioSettingsAndSessionLevelsAsync();
             await CheckSpeakerMuteControllerAsync();
+            await CheckStageZeroContractsAsync();
+            await CheckVirtualCableAsync();
             CheckRndisDetection();
             CheckRndisPresets();
             await CheckRndisPairingAndTelemetryAsync();

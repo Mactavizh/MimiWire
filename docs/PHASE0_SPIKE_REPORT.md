@@ -1,15 +1,15 @@
 # MimiWire Phase 0 — 环境、契约、核心库与四大真机 Spike 汇总报告
 
 > 验收日期：2026-11-27  
-> 真机测试环境：Windows 11 Pro Build `26300.9974` (x64, MediaTek BT) ⇄ Motorola edge s `XT2125-4` (Android 17 / API 37, arm64-v8a, Magisk Root)
+> 真机测试环境：Windows 11 Pro Build `26300.9974` (x64，有蓝牙) ⇄ Android 17 手机 (API 37, arm64-v8a, Magisk Root)
 
 ---
 
 ## 1. E 盘隔离工具链与磁盘预算验收
-- **`.NET 10.0.404 LTS SDK`** (`E:\DevTools\dotnet`) — 无 Visual Studio 纯 CLI 编译并发布原生 WinUI 3 (`Microsoft.WindowsAppSDK 2.7.0`)。
-- **`Zig 0.17.1`** (`E:\DevTools\zig`) — 无 MSVC 编译纯自包含 Win64 PE32+ DLL（仅依赖 `KERNEL32.dll` + 系统内置 UCRT API sets）。
-- **`Android SDK`** (`E:\DevTools\AndroidSDK`) — `platform-tools` (`adb 37.0.3`), `platforms;android-36`, `platforms;android-37.0`, `build-tools;36.1.0 & 37.0.0`, `cmake;3.31.6`, `ndk;28.2.13676358`（未安装任何模拟器/系统镜像）。
-- **C 盘保护**：通过 [scripts/env.ps1](../scripts/env.ps1) 将所有 NuGet/Gradle/Zig/TEMP 缓存隔离至 E 盘（支持宿主机与 Codex 沙盒自动回落），**C 盘全程零膨胀**。
+- **`.NET 10.0.404 LTS SDK`** — 无 Visual Studio 纯 CLI 编译并发布原生 WinUI 3 (`Microsoft.WindowsAppSDK 2.7.0`)。
+- **`Zig 0.17.1`** — 无 MSVC 编译纯自包含 Win64 PE32+ DLL（仅依赖 `KERNEL32.dll` + 系统内置 UCRT API sets）。
+- **`Android SDK`** — `platform-tools` (`adb 37.0.3`), `platforms;android-36`, `platforms;android-37.0`, `build-tools;36.1.0 & 37.0.0`, `cmake;3.31.6`, `ndk;28.2.13676358`（未安装任何模拟器/系统镜像）。
+- **系统盘保护**：通过 [scripts/env.ps1](../scripts/env.ps1) 将 NuGet、Gradle、Zig 和临时文件写入独立缓存。测试期间系统盘空间占用保持稳定。
 
 ## 2. 六份冻结契约与协议黄金向量（GPT-6.2-Astra High 审计）
 - `docs/specs/01..06` 全部冻结并完成跨文档一致性审计（见 [SPEC_AUDIT_NOTES.md](specs/SPEC_AUDIT_NOTES.md)）：
@@ -29,8 +29,8 @@
 
 | Spike | 测试目标 | 实测关键数据与结论 | 决策影响 |
 |---|---|---|---|
-| **S1-A（Root）** | XT2125-4 Android 17 `su` + `app_process` 启动 `REMOTE_SUBMIX` | **通过**：`opened=true, started=true, framesRead=286720`（6 秒 48kHz，零异常、零弹窗） | Phase 4 Root 专业捕获模式完全可行 |
-| **S1-B（标准）** | XT2125-4 Android 17 `MediaProjection` + `AudioPlaybackCapture`（亮屏 / 音量0 / 锁屏） | **通过**：亮屏与锁屏（`screen_on=false, locked=true`）全程稳定 **48 kHz `-16.99 dBFS`** 不断流；**媒体音量调至 0 时手机外放静音而捕获仍为满幅 `-16.99 dBFS`** | 免 Root 标准模式也可提供“一键静音本机扬声器”开关（后续在一加 13T 复测确认） |
-| **S2（Win11）** | Build 26300 `IAudioClient3` + 进程排除 Loopback + 端点枚举 | **通过**：Realtek 默认 MixFormat **44.1 kHz**（最小周期 **10.159 ms**），TE-C 耳机 **192 kHz**；进程排除 Loopback 全调用 `S_OK` 捕获 46 包；100 次热路径循环 **0 字节 GC 分配** | Phase 1 渲染端须支持 48k → 端点 MixFormat 转换；虚拟麦可用 `网易虚拟音频设备` 或 VB-Cable 实测 |
-| **S3（蓝牙）** | MediaTek BT ↔ XT2125-4 安全 RFCOMM 30 秒对称双向（112 kbps × 2） | **通过**：PC `AF_BTH` 动态 SDP 连接耗时 **801 ms**；收 1501 / 发 1500 包 **0 丢包 0 乱序 0 过期**；PC 写阻塞 p99 仅 **0.43 ms**；接收间隔 p50 `19.99 ms` / p99 `60.16 ms` / **最大突发空窗 `157.49 ms`** | **蓝牙保留为正式功能！** 实测解释了系统 A2DP 卡顿原因（157ms 突发空窗），蓝牙抗卡顿档目标缓冲设为 `120–240 ms` 即可彻底消除卡顿 |
-| **S4（构建）** | 无 VS 编译发布 WinUI 3 + Android MD3 APK 真机安装 | **通过**：WinUI 3 需开 `EnableMsixTooling=true` 生成 `.pri` 配合 `WindowsPackageType=None` 实现无 VS 自包含发布，真桌面烟测 `passed=true`；Android MD3 APK 一次性编译并 `adb install` 到 XT2125-4 运行 | 全平台无痛 CLI 构建闭环彻底打通 |
+| **S1-A（Root）** | Android 17 `su` + `app_process` 启动 `REMOTE_SUBMIX` | **通过**：`opened=true, started=true, framesRead=286720`（6 秒 48kHz，零异常、零弹窗） | Phase 4 Root 专业捕获模式完全可行 |
+| **S1-B（标准）** | Android 17 `MediaProjection` + `AudioPlaybackCapture`（亮屏 / 音量0 / 锁屏） | **通过**：亮屏与锁屏（`screen_on=false, locked=true`）全程稳定 **48 kHz `-16.99 dBFS`** 不断流；**媒体音量调至 0 时手机外放静音而捕获仍为满幅 `-16.99 dBFS`** | 免 Root 标准模式也可提供“一键静音本机扬声器”开关（后续已在另一台手机复测） |
+| **S2（Win11）** | Build 26300 `IAudioClient3` + 进程排除 Loopback + 端点枚举 | **通过**：默认播放设备 MixFormat **44.1 kHz**（最小周期 **10.159 ms**），耳机 **192 kHz**；进程排除 Loopback 全调用 `S_OK` 捕获 46 包；100 次热路径循环 **0 字节 GC 分配** | Phase 1 渲染端须支持 48k → 端点 MixFormat 转换；虚拟麦可用 `网易虚拟音频设备` 或 VB-Cable 实测 |
+| **S3（蓝牙）** | 电脑与手机安全 RFCOMM 30 秒对称双向（112 kbps × 2） | **通过**：PC `AF_BTH` 动态 SDP 连接耗时 **801 ms**；收 1501 / 发 1500 包 **0 丢包 0 乱序 0 过期**；PC 写阻塞 p99 仅 **0.43 ms**；接收间隔 p50 `19.99 ms` / p99 `60.16 ms` / **最大突发空窗 `157.49 ms`** | **蓝牙保留为正式功能！** 实测解释了系统 A2DP 卡顿原因（157ms 突发空窗），蓝牙抗卡顿档目标缓冲设为 `120–240 ms` 即可彻底消除卡顿 |
+| **S4（构建）** | 无 VS 编译发布 WinUI 3 + Android MD3 APK 真机安装 | **通过**：WinUI 3 需开 `EnableMsixTooling=true` 生成 `.pri` 配合 `WindowsPackageType=None` 实现无 VS 自包含发布，真桌面烟测 `passed=true`；Android MD3 APK 一次性编译并通过 `adb install` 安装到测试手机运行 | 全平台无痛 CLI 构建闭环彻底打通 |

@@ -1,24 +1,15 @@
-# MimiWire Isolated E-Drive Developer Environment (Host + Codex Sandbox Safe)
-# Dot-source before any build/test command: `. E:\Others\Workplace\Codex\MimiWire\scripts\env.ps1`
+# Dot-source before building or testing. Set SDK roots and PATH for your installed tools.
+# Set MIMIWIRE_CACHE_ROOT to use a cache outside the repository.
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$cacheRoot = 'E:\DevCache'
-try {
-    $probeFile = Join-Path $cacheRoot ".write_probe_$PID"
-    New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
-    [System.IO.File]::WriteAllText($probeFile, 'ok')
-    Remove-Item -Force $probeFile -ErrorAction SilentlyContinue
-} catch {
-    # Fallback inside workspace (still on E: drive!) when running under Codex workspace-write sandbox
-    $cacheRoot = Join-Path $repoRoot '.cache'
-}
+$cacheRoot = if ($env:MIMIWIRE_CACHE_ROOT) { $env:MIMIWIRE_CACHE_ROOT } else { Join-Path $repoRoot '.cache' }
+$cacheRoot = [System.IO.Path]::GetFullPath($cacheRoot)
 
 $subDirs = @('nuget','nuget-http','nuget-plugins','gradle','android-user','dotnet-cli','zig-global','zig-local','tmp')
 foreach ($sd in $subDirs) {
     New-Item -ItemType Directory -Force -Path (Join-Path $cacheRoot $sd) | Out-Null
 }
 
-$env:DOTNET_ROOT = 'E:\DevTools\dotnet'
 $env:DOTNET_CLI_HOME = Join-Path $cacheRoot 'dotnet-cli'
 $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
 $env:DOTNET_NOLOGO = '1'
@@ -27,9 +18,14 @@ $env:NUGET_PACKAGES = Join-Path $cacheRoot 'nuget'
 $env:NUGET_HTTP_CACHE_PATH = Join-Path $cacheRoot 'nuget-http'
 $env:NUGET_PLUGINS_CACHE_PATH = Join-Path $cacheRoot 'nuget-plugins'
 
-$env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-21.0.8.9-hotspot'
-$env:ANDROID_HOME = 'E:\DevTools\AndroidSDK'
-$env:ANDROID_SDK_ROOT = 'E:\DevTools\AndroidSDK'
+if (-not $env:ANDROID_HOME) {
+    if ($env:ANDROID_SDK_ROOT) {
+        $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT
+    } elseif ($env:LOCALAPPDATA) {
+        $defaultAndroidSdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+        if (Test-Path -LiteralPath $defaultAndroidSdk -PathType Container) { $env:ANDROID_HOME = $defaultAndroidSdk }
+    }
+}
 $env:ANDROID_USER_HOME = Join-Path $cacheRoot 'android-user'
 $env:GRADLE_USER_HOME = Join-Path $cacheRoot 'gradle'
 
@@ -52,11 +48,12 @@ if ($inet -and $inet.ProxyEnable -eq 1 -and $inet.ProxyServer) {
 }
 
 $prepend = @(
-    'E:\DevTools\dotnet',
-    'E:\DevTools\zig',
-    'E:\DevTools\AndroidSDK\cmdline-tools\latest\bin',
-    'E:\DevTools\AndroidSDK\platform-tools',
-    'C:\Program Files\Microsoft\jdk-21.0.8.9-hotspot\bin'
+    if ($env:DOTNET_ROOT) { $env:DOTNET_ROOT }
+    if ($env:ANDROID_HOME) {
+        Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin'
+        Join-Path $env:ANDROID_HOME 'platform-tools'
+    }
+    if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin' }
 )
 $currentParts = ($env:PATH -split ';') | Where-Object { $_ -and ($prepend -notcontains $_) }
 $env:PATH = (($prepend + $currentParts) -join ';')

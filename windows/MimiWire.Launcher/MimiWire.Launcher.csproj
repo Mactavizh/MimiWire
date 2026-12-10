@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseAppHost>false</UseAppHost>
+    <ZigExe Condition="'$(ZigExe)' == ''">zig</ZigExe>
+  </PropertyGroup>
+  <Target Name="SetNativeLauncherPaths">
+    <PropertyGroup>
+      <NativeLauncherPath Condition="'$(NativeLauncherPath)' == ''">$(TargetDir)MimiWire.exe</NativeLauncherPath>
+      <LauncherResource>$(IntermediateOutputPath)MimiWire.res</LauncherResource>
+    </PropertyGroup>
+  </Target>
+  <Target Name="BuildNativeLauncher" AfterTargets="Build" DependsOnTargets="SetNativeLauncherPaths"
+          Inputs="Launcher.c;Launcher.rc;MimiWire.ico;$(MSBuildProjectFullPath)" Outputs="$(NativeLauncherPath)">
+    <Exec Command="&quot;$(ZigExe)&quot; rc /fo &quot;$(LauncherResource)&quot; Launcher.rc" />
+    <Exec Command="&quot;$(ZigExe)&quot; cc -target x86_64-windows-gnu -municode -Wl,--subsystem,windows -Oz -s -Wall -Wextra -Werror Launcher.c &quot;$(LauncherResource)&quot; -luser32 -lshell32 -o &quot;$(NativeLauncherPath)&quot;" />
+    <ItemGroup>
+      <FileWrites Include="$(LauncherResource);$(NativeLauncherPath)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -38,6 +38,7 @@ internal abstract unsafe partial class WasapiCapture(bool syntheticTone, ulong m
     internal float PeakR => Volatile.Read(ref _peakR);
     internal float RmsL => Volatile.Read(ref _rmsL);
     internal float RmsR => Volatile.Read(ref _rmsR);
+    internal float WaveformRms => MimiWire.Core.Session.AudioWaveformSample.Stereo(RmsL, RmsR);
 
     protected CancellationToken StopToken => _stop.Token;
     protected abstract IAudioClient Activate();

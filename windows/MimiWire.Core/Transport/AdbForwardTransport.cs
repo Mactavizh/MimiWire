@@ -5,9 +5,18 @@ using System.Net.Sockets;
 
 namespace MimiWire.Core.Transport;
 
+internal sealed class AdbAuthorizationException(string message) : IOException(message)
+{
+    internal static bool IsAuthorizationFailure(string text) =>
+        text.Contains("unauthorized", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("offline", StringComparison.OrdinalIgnoreCase);
+}
+
 public sealed record AdbDeviceInfo(string Serial, string State, string? Model)
 {
     public bool IsConnected => State == "device";
+    public string DisplayName => PairedName ?? Model ?? Serial;
+    internal string? PairedName { get; init; }
 }
 
 internal sealed class AdbForwardTransport(TcpClient tcp, string adb, string serial, int port) : MediaTransport(tcp)
@@ -16,16 +25,22 @@ internal sealed class AdbForwardTransport(TcpClient tcp, string adb, string seri
 
     internal static async Task<IReadOnlyList<AdbDeviceInfo>> ListDevicesAsync(CancellationToken ct)
     {
-        string result = await RunAdbAsync(FindAdb(), ct, "devices", "-l").ConfigureAwait(false);
+        return ParseDevices(await RunAdbAsync(FindAdb(), ct, "devices", "-l").ConfigureAwait(false));
+    }
+
+    internal static IReadOnlyList<AdbDeviceInfo> ParseDevices(string result)
+    {
         var devices = new List<AdbDeviceInfo>();
         foreach (string line in result.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
         {
-            if (line.StartsWith("List of devices", StringComparison.Ordinal))
+            if (line.StartsWith("List of devices", StringComparison.Ordinal) || line.StartsWith('*'))
                 continue;
             string[] tokens = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (tokens.Length >= 2)
-                devices.Add(new AdbDeviceInfo(tokens[0], tokens[1],
-                    tokens.Skip(2).FirstOrDefault(t => t.StartsWith("model:", StringComparison.Ordinal))?[6..]));
+            if (tokens.Length < 2) continue;
+            var model = tokens.Skip(2).FirstOrDefault(t => t.StartsWith("model:", StringComparison.Ordinal))?[6..];
+            if (model is not null)
+                model = string.Join(' ', model.Split('_', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            devices.Add(new AdbDeviceInfo(tokens[0], tokens[1], string.IsNullOrEmpty(model) ? null : model));
         }
         return devices.AsReadOnly();
     }
@@ -66,8 +81,14 @@ internal sealed class AdbForwardTransport(TcpClient tcp, string adb, string seri
             if (File.Exists(candidate))
                 return candidate;
         }
-        const string fallback = @"E:\DevTools\AndroidSDK\platform-tools\adb.exe";
-        return File.Exists(fallback) ? fallback : throw new FileNotFoundException("adb.exe was not found.");
+        foreach (string variable in new[] { "ANDROID_HOME", "ANDROID_SDK_ROOT" })
+        {
+            string? sdkRoot = Environment.GetEnvironmentVariable(variable);
+            if (string.IsNullOrWhiteSpace(sdkRoot)) continue;
+            string candidate = Path.Combine(sdkRoot, "platform-tools", "adb.exe");
+            if (File.Exists(candidate)) return candidate;
+        }
+        throw new FileNotFoundException("adb.exe was not found on PATH or under ANDROID_HOME or ANDROID_SDK_ROOT.");
     }
 
     private static async Task<string> RunAdbAsync(string adb, CancellationToken ct, params string[] arguments)
@@ -94,7 +115,12 @@ internal sealed class AdbForwardTransport(TcpClient tcp, string adb, string seri
         }
 
         if (process.ExitCode != 0)
-            throw new IOException("ADB failed: " + (await stderr.ConfigureAwait(false)).Trim());
+        {
+            string error = (await stderr.ConfigureAwait(false)).Trim();
+            if (AdbAuthorizationException.IsAuthorizationFailure(error))
+                throw new AdbAuthorizationException(error);
+            throw new IOException("ADB failed: " + error);
+        }
         return await stdout.ConfigureAwait(false);
     }
 

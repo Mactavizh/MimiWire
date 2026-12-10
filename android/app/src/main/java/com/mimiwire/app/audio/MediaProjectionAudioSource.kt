@@ -13,6 +13,7 @@ internal class MediaProjectionAudioSource(
     excludeSelf: Boolean = true,
     stream2Active: Boolean,
     main: Handler,
+    private val startRecording: (() -> Unit) -> Boolean,
     onProjectionStopped: () -> Unit,
 ) : IAudioSource {
     private var recorder: AudioRecord? = null
@@ -48,7 +49,7 @@ internal class MediaProjectionAudioSource(
         recorder = record
         check(record.state == AudioRecord.STATE_INITIALIZED &&
             record.sampleRate == SAMPLE_RATE && record.channelCount == 2 && record.audioFormat == encoding)
-        record.startRecording()
+        check(startRecording(record::startRecording)) { "授权对应的连接已结束" }
         check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
     }
 

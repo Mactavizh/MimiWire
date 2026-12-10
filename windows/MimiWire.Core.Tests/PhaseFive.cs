@@ -118,10 +118,12 @@ internal static partial class Program
                 frame => frame.Header.StreamId == 4, ct);
             Equal(beforeFailure.Header.Seq + 1, afterFailure.Header.Seq, "pre-flight failure preserves Stream 4 pacing");
             var intact = session.GetSnapshot();
+            var oldSessionStop = TrayStreamCommand.From(intact, 3);
             Equal(firstSessionId, intact.SessionId, "pre-flight failure preserves session");
             Check(intact is { LinkState: LinkState.Connected, TransportKind: TransportKind.LanUdp,
                 PcSystem: StreamFlowState.ActiveAudible, PcMic: StreamFlowState.ActiveAudible },
                 "pre-flight failure preserves transport and both senders");
+            await session.SetVirtualMicEndpointAsync("test-cable");
             await session.StartPhoneMicAsync(ct: ct);
             await ReadControlAsync(firstStream, firstCodec, "stream_request", 3, ct);
             await SendPhaseFiveControlAsync(firstStream, firstCodec, opus.Control("stream_start", 3), ct);
@@ -159,10 +161,30 @@ internal static partial class Program
             Equal<TransportKind?>(TransportKind.UsbRndis, switched.TransportKind, "session switched to RNDIS");
             Equal(StreamFlowState.Off, switched.PhoneMic, "Stream 3 remains off on new transport");
 
+            await session.ExecuteTrayStreamCommandAsync(oldSessionStop);
+            Equal(StreamFlowState.ActiveAudible, session.GetSnapshot().PcMic, "old tray command cannot stop the new session's mic");
+            var menuStop = TrayStreamCommand.From(switched, 3);
+            Equal(TrayStreamAction.Stop, menuStop.Action, "active PC mic menu opens with Stop");
+
             await SendPhaseFiveControlAsync(secondStream, secondCodec,
                 new { v = 1, op = "stream_stop", stream_id = 4, reason = "user_stop" }, ct);
             var remoteStop = await WaitSnapshotAsync(session, s => s.PcMic == StreamFlowState.Off, ct);
             Equal(StreamFlowState.ActiveAudible, remoteStop.PcSystem, "remote Stream 4 stop leaves Stream 2 active");
+            await session.ExecuteTrayStreamCommandAsync(menuStop);
+            Check(session.GetSnapshot() is { PcMic: StreamFlowState.Off, PcMicConfig: null },
+                "clicking the original tray Stop after the peer stopped the PC mic leaves it off");
+
+            // Regression: queued tray Start cancelled by StopAllStreamsAsync while prior stop finishes.
+            await session.StartPcMicAsync(syntheticTone: true, ct);
+            await WaitSnapshotAsync(session, s => s.PcMic == StreamFlowState.ActiveAudible, ct);
+            var stopInFlight = session.StopPcMicAsync();
+            var trayStartWhileStopping = session.ExecuteTrayStreamCommandAsync(
+                new TrayStreamCommand(switched.SessionId, 3, TrayStreamAction.Start));
+            var stopAll = session.StopAllStreamsAsync();
+            await Task.WhenAll(stopInFlight, trayStartWhileStopping, stopAll);
+            Check(session.GetSnapshot() is { PcMic: StreamFlowState.Off, PcMicConfig: null },
+                "StopAllStreamsAsync cancels a queued tray PC mic Start");
+            Console.WriteLine("PASS tray PC mic Stop stays idempotent, StopAll cancels queued Start, and stale session commands drop");
             await session.DisconnectAsync();
         }
         finally

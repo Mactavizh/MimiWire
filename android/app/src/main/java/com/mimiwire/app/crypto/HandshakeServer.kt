@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 internal data class DeviceIdentity(val id: String, val keys: KeyPair)
+internal data class PeerRecord(val fingerprint: String, val displayName: String?, val lastConnectedEpochMs: Long)
 
 internal interface IdentityStore {
     val identity: DeviceIdentity
@@ -64,13 +65,43 @@ internal class FileIdentityStore(private val root: Path) : IdentityStore {
     private val peers by lazy { load(peerFile) }
 
     @Synchronized
-    override fun isPaired(fingerprint: String) = peers.getProperty(fingerprint) == "1"
+    override fun isPaired(fingerprint: String) = peers.containsKey(fingerprint)
 
     @Synchronized
     override fun pair(fingerprint: String) {
+        if (isPaired(fingerprint)) return
         val next = Properties().apply { putAll(peers); setProperty(fingerprint, "1") }
         save(peerFile, next)
         peers.putAll(next)
+    }
+
+    @Synchronized
+    fun pairedPeers(): List<PeerRecord> = peers.stringPropertyNames().map { fingerprint ->
+        val parts = peers.getProperty(fingerprint).split(',', limit = 2)
+        val time = if (parts.size == 2) parts[0].toLongOrNull() ?: 0L else 0L
+        val name = parts.getOrNull(1)?.takeIf(String::isNotEmpty)?.let {
+            runCatching { String(Base64.getDecoder().decode(it), Charsets.UTF_8) }.getOrNull()
+        }
+        PeerRecord(fingerprint, name, time)
+    }.sortedWith(compareByDescending<PeerRecord> { it.lastConnectedEpochMs }.thenBy { it.fingerprint })
+
+    @Synchronized
+    fun recordConnection(fingerprint: String, displayName: String?, epochMs: Long) {
+        if (!isPaired(fingerprint)) return
+        val name = displayName?.trim()?.take(100)?.takeIf(String::isNotEmpty)
+        val encoded = name?.let { Base64.getEncoder().encodeToString(it.toByteArray(Charsets.UTF_8)) }.orEmpty()
+        val next = Properties().apply { putAll(peers); setProperty(fingerprint, "$epochMs,$encoded") }
+        save(peerFile, next)
+        peers.putAll(next)
+    }
+
+    @Synchronized
+    fun revokePeer(fingerprint: String): Boolean {
+        if (!isPaired(fingerprint)) return false
+        val next = Properties().apply { putAll(peers); remove(fingerprint) }
+        save(peerFile, next)
+        peers.remove(fingerprint)
+        return true
     }
 
     @Synchronized
@@ -102,8 +133,11 @@ internal class FileIdentityStore(private val root: Path) : IdentityStore {
     }
 }
 
-internal class QrPairing(private val now: () -> Long = System::nanoTime) {
-    class Offer(val fingerprint: String, val secret: ByteArray, val deadline: Long) {
+internal class QrPairing(
+    private val elapsedMs: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
+    private val onDeadlineChanged: (Long?) -> Unit = {},
+) {
+    class Offer(val fingerprint: String, val secret: ByteArray, val expiresAtElapsedMs: Long) {
         var expiry: ScheduledFuture<*>? = null
         fun retire() {
             expiry?.cancel(false)
@@ -137,7 +171,7 @@ internal class QrPairing(private val now: () -> Long = System::nanoTime) {
                         reader.beginArray()
                         while (reader.hasNext()) {
                             require(reader.peek() == JsonToken.STRING)
-                            reader.nextString()
+                            require(isIpLiteral(reader.nextString()))
                         }
                         reader.endArray()
                     }
@@ -169,9 +203,10 @@ internal class QrPairing(private val now: () -> Long = System::nanoTime) {
 
     @Synchronized
     private fun arm(fingerprint: String, secret: ByteArray): Offer {
-        val offer = Offer(fingerprint, secret, now() + TTL_NANOS)
+        val offer = Offer(fingerprint, secret, elapsedMs() + TTL_MS)
         offers.put(fingerprint, offer)?.retire()
-        offer.expiry = expiry.schedule({ expire(offer) }, TTL_NANOS, TimeUnit.NANOSECONDS)
+        offer.expiry = expiry.schedule({ expire(offer) }, TTL_MS, TimeUnit.MILLISECONDS)
+        publishDeadline()
         return offer
     }
 
@@ -181,14 +216,20 @@ internal class QrPairing(private val now: () -> Long = System::nanoTime) {
     }
 
     @Synchronized
+    fun cancelFingerprint(fingerprint: String) { offers[fingerprint]?.let(::expire) }
+
+    @Synchronized
     private fun expire(offer: Offer) {
-        if (offers.remove(offer.fingerprint, offer)) offer.retire()
+        if (offers.remove(offer.fingerprint, offer)) {
+            offer.retire()
+            publishDeadline()
+        }
     }
 
     @Synchronized
     fun match(fingerprint: String, secretCopy: ByteArray): Offer? {
         val offer = offers[fingerprint] ?: return null
-        if (offer.deadline - now() <= 0) {
+        if (elapsedMs() >= offer.expiresAtElapsedMs) {
             expire(offer)
             return null
         }
@@ -199,7 +240,7 @@ internal class QrPairing(private val now: () -> Long = System::nanoTime) {
     @Synchronized
     fun consume(offer: Offer, pin: () -> Unit): Boolean {
         if (offers[offer.fingerprint] !== offer) return false
-        if (offer.deadline - now() <= 0) {
+        if (elapsedMs() >= offer.expiresAtElapsedMs) {
             expire(offer)
             return false
         }
@@ -212,21 +253,84 @@ internal class QrPairing(private val now: () -> Long = System::nanoTime) {
     fun clear() {
         offers.values.forEach(Offer::retire)
         offers.clear()
+        publishDeadline()
     }
 
+    private fun publishDeadline() = onDeadlineChanged(
+        offers.values.maxOfOrNull(Offer::expiresAtElapsedMs)?.takeIf { it > elapsedMs() },
+    )
+
     companion object {
-        private val TTL_NANOS = TimeUnit.SECONDS.toNanos(120)
+        private const val TTL_MS = 120_000L
         private val expiry = ScheduledThreadPoolExecutor(1) { work ->
             Thread(work, "mw-qr-expiry").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
     }
 }
 
-internal class SasChallenge(val code: String) {
+private fun isIpv4Literal(value: String): Boolean {
+    val parts = value.split('.')
+    return parts.size == 4 && parts.all { part ->
+        part.length in 1..3 && (part.length == 1 || part[0] != '0') &&
+            part.all { it in '0'..'9' } && part.toInt() <= 255
+    }
+}
+
+private fun isIpLiteral(value: String): Boolean {
+    if (':' !in value) return isIpv4Literal(value)
+    // A Windows IPv6 literal can include a numeric scope ID.
+    val address = value.substringBefore('%')
+    if (address != value) {
+        val scope = value.substringAfter('%')
+        if (scope.isEmpty() || scope.any { it !in '0'..'9' } || scope.toUIntOrNull() == null) return false
+    }
+    val halves = address.split("::", limit = 3)
+    if (halves.size > 2) return false
+    val left = if (halves[0].isEmpty()) emptyList() else halves[0].split(':')
+    val right = halves.getOrNull(1)?.takeIf(String::isNotEmpty)?.split(':').orEmpty()
+    val groups = left + right
+    var count = 0
+    for ((index, group) in groups.withIndex()) {
+        if ('.' in group) {
+            if (index != groups.lastIndex || !address.endsWith(group) || !isIpv4Literal(group)) return false
+            count += 2
+        } else {
+            if (group.length !in 1..4 || group.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return false
+            count++
+        }
+    }
+    return if (halves.size == 2) count < 8 else count == 8
+}
+
+internal class SasChallenge(
+    val code: String,
+    private val elapsedMs: () -> Long,
+    val expiresAtElapsedMs: Long = elapsedMs() + 120_000L,
+) {
+    private enum class ClientFinish { WAITING, VERIFIED, ABORTED }
+
+    val attemptId: String = UUID.randomUUID().toString()
     private val decision = CompletableFuture<Boolean>()
-    fun resolve(accepted: Boolean) { decision.complete(accepted) }
+    @Volatile private var clientFinish = ClientFinish.WAITING
+    val awaitingLocalDecision: Boolean get() = clientFinish == ClientFinish.VERIFIED
+    val locallyConfirmed: Boolean get() = decision.getNow(false)
+    fun resolve(accepted: Boolean) { decision.complete(accepted && elapsedMs() < expiresAtElapsedMs) }
+
+    @Synchronized fun markClientFinishVerified(): Boolean {
+        if (clientFinish == ClientFinish.ABORTED) return false
+        clientFinish = ClientFinish.VERIFIED
+        return true
+    }
+
+    @Synchronized fun rejectAndShouldClose(): Boolean {
+        if (clientFinish != ClientFinish.VERIFIED) clientFinish = ClientFinish.ABORTED
+        resolve(false)
+        return clientFinish == ClientFinish.ABORTED
+    }
+
     fun await(timeoutMs: Long) = try {
-        decision.get(timeoutMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        val remaining = minOf(timeoutMs, expiresAtElapsedMs - elapsedMs())
+        remaining > 0 && decision.get(remaining, TimeUnit.MILLISECONDS) && elapsedMs() < expiresAtElapsedMs
     } catch (_: TimeoutException) {
         false
     }
@@ -236,7 +340,7 @@ internal enum class TransportMode(val telemetry: String) {
     STREAM_MULTIPLEX("usb_adb"), LAN_SPLIT_UDP("lan_udp")
 }
 
-internal data class HandshakeResult(val mode: TransportMode, val keys: SessionKeys)
+internal data class HandshakeResult(val mode: TransportMode, val keys: SessionKeys, val fingerprint: String)
 
 internal class HandshakeServer(
     private val store: IdentityStore,
@@ -246,10 +350,12 @@ internal class HandshakeServer(
     private val random: SecureRandom = SecureRandom(),
     private val authorizeSas: () -> Boolean,
     private val allowedTransport: TransportMode? = null,
+    private val elapsedMs: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
 ) {
     fun run(
         input: InputStream, output: OutputStream,
         waitForFinish: (Int) -> Unit,
+        writeVerifiedFinish: (String?, () -> Unit) -> Boolean = { _, write -> write(); true },
         commitPairing: (() -> Boolean) -> Boolean? = { it() },
     ): HandshakeResult? {
         val length = readLength(input)
@@ -300,7 +406,7 @@ internal class HandshakeServer(
             val transcript = ProtocolCrypto.transcript(mode, transport.ordinal, boundPort, clientNonce, clientEph,
                 clientId, serverNonce, serverEph, serverId, qrSecret)
             val hash = try { ProtocolCrypto.sha256(transcript) } finally { transcript.fill(0) }
-            challenge = if (mode == 2) SasChallenge(ProtocolCrypto.sas(hash)) else null
+            challenge = if (mode == 2) SasChallenge(ProtocolCrypto.sas(hash), elapsedMs) else null
             val timeout = if (challenge == null) 5_000 else 120_000
             val started = System.nanoTime()
             if (challenge != null) onSas(challenge)
@@ -314,8 +420,13 @@ internal class HandshakeServer(
             if (decision != 0) return null
             if (!ProtocolCrypto.verify(peerIdentity, false, hash, finish.copyOfRange(2, 66)))
                 return status(output, 6, 1)
-            if (challenge != null && !challenge.await(timeout - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)))
-                return status(output, 6, 2)
+            if (challenge != null) {
+                if (!challenge.markClientFinishVerified()) return null
+                if (!challenge.await(timeout - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))) {
+                    writeVerifiedFinish(challenge.attemptId) { writeMessage(output, byteArrayOf(6, 2)) }
+                    return null
+                }
+            }
             val secret = ProtocolCrypto.sharedSecret(ephemeral.private, peerEphemeral)
             val keys = try {
                 ProtocolCrypto.derive(secret, hash)
@@ -331,10 +442,13 @@ internal class HandshakeServer(
                         else -> store.isPaired(fingerprint)
                     }
                 } ?: return null
-                if (!committed) return if (offer != null) status(output, 6, 3) else null
-                writeMessage(output, byteArrayOf(6, 0))
+                if (!committed) {
+                    if (offer != null) writeVerifiedFinish(null) { writeMessage(output, byteArrayOf(6, 3)) }
+                    return null
+                }
+                if (!writeVerifiedFinish(challenge?.attemptId) { writeMessage(output, byteArrayOf(6, 0)) }) return null
                 handedOff = true
-                return HandshakeResult(transport, keys)
+                return HandshakeResult(transport, keys, fingerprint)
             } finally {
                 if (!handedOff) keys.zeroize()
             }

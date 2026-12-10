@@ -1,463 +1,519 @@
 package com.mimiwire.app.ui
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.activity.BackEventCompat
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mimiwire.app.audio.CaptureMeter
-import com.mimiwire.app.audio.StreamAudioConfig
-import com.mimiwire.app.crypto.TransportMode
-import com.mimiwire.app.net.BITRATE_KBPS
-import com.mimiwire.app.net.TCP_PORT
-import com.mimiwire.app.service.CaptureAuth
-import com.mimiwire.app.service.CaptureMode
 import com.mimiwire.app.service.Dashboard
-import com.mimiwire.app.service.StreamFlow
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.StateFlow
-import java.util.Locale
-import kotlin.math.log10
-import kotlin.math.roundToInt
+import com.mimiwire.app.service.MimiWireRuntime
+import com.mimiwire.app.service.MotionStyle
+import com.mimiwire.app.ui.components.*
+import com.mimiwire.app.ui.screens.*
+import com.mimiwire.app.ui.theme.LocalMotionStyle
+import com.mimiwire.app.ui.theme.mimiColor
+import com.mimiwire.app.ui.theme.pageTitle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
-@Composable
-internal fun MimiWireTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
-    val scheme = when {
-        Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(context)
-        Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(context)
-        dark -> darkColorScheme(primary = Color(0xFF8FD6BE), surface = Color(0xFF101512))
-        else -> lightColorScheme(primary = Color(0xFF246B57), surface = Color(0xFFF6FBF7))
-    }
-    MaterialTheme(colorScheme = scheme, content = content)
+private enum class Tab(val label: String, val icon: Symbol, val title: String = label) {
+    HOME("首页", Symbol.HOME, "MimiWire"), CONNECTION("连接", Symbol.LINK),
+    QUALITY("音质", Symbol.AUDIO), SETTINGS("设置", Symbol.SETTINGS),
 }
+private enum class Detail { HEALTH, ABOUT, ONBOARDING }
+private val expandedHeadingHeight = 108.dp
+private val pageTurn = tween<Float>(300, easing = FastOutSlowInEasing)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MimiWireScreen(
-    runtime: StateFlow<Dashboard>,
-    onListen: (Boolean) -> Unit,
-    onCapture: (Boolean) -> Unit,
-    onRootCapture: (Boolean) -> Unit,
-    onRecheckRoot: () -> Unit,
-    onBluetoothPermission: () -> Unit,
-    onMute: (Boolean) -> Unit,
-    onRestoreLegacyVolume: () -> Unit = {},
-    onDismissLegacyVolume: () -> Unit = {},
-    onTone: (Boolean) -> Unit,
-    onDiagnostic: (Boolean) -> Unit,
-    onQr: (String) -> Boolean,
-    onMic: (Boolean, String) -> Unit,
-    onStream2Mute: (Boolean) -> Unit,
-    onStream2Volume: (Float) -> Unit,
-    onStream2VolumeFinished: () -> Unit = {},
-    onStream2Stop: () -> Unit,
-    onStream4Mute: (Boolean) -> Unit,
-    onStream4Volume: (Float) -> Unit,
-    onStream4VolumeFinished: () -> Unit = {},
-    onStream4Stop: () -> Unit,
-    onStream4Record: (Boolean) -> Unit,
-    onPreset: (Int, StreamAudioConfig) -> Unit,
-    onForgetPeers: () -> Unit,
-) {
-    val state by runtime.collectAsState()
-    var settings by rememberSaveable { mutableStateOf(false) }
-    var forgetting by rememberSaveable { mutableStateOf(false) }
-    var qr by rememberSaveable { mutableStateOf(false) }
-    var health by rememberSaveable { mutableStateOf(false) }
-    var processing by rememberSaveable { mutableStateOf("voice") }
-    var useRoot by rememberSaveable { mutableStateOf(false) }
-    val sharing = state.flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible) ||
-        state.auth == CaptureAuth.AwaitingUserConsent
+internal fun MimiWireScreen(state: Dashboard, activity: MainActivity) {
+    val pager = rememberPagerState { Tab.entries.size }
+    var detail by rememberSaveable {
+        mutableStateOf(if (state.uiPreferences.onboardingCompleted) null else Detail.ONBOARDING)
+    }
+    var scanner by rememberSaveable { mutableStateOf(false) }
+    var switchChannel by rememberSaveable { mutableStateOf(false) }
+    var disconnectToScan by rememberSaveable { mutableStateOf(false) }
+    var scanAfterDisconnect by rememberSaveable { mutableStateOf(false) }
+    val permissions = rememberHealth(activity, state)
+    val colors = MaterialTheme.colorScheme
+    val pages = rememberSaveableStateHolder()
+    val snackbar = remember { SnackbarHostState() }
+    val motionStyle = LocalMotionStyle.current
+    val motion = motionStyle != MotionStyle.OFF
+    val playful = motionStyle == MotionStyle.PLAYFUL
+    val surface by mimiColor(colors.surface, "page background")
+    var presentedDetail by remember { mutableStateOf(detail) }
+    val detailReveal = remember { Animatable(if (detail == null) 0f else 1f) }
+    val showNav = detail == null && (!motion || presentedDetail == null)
+    val canCloseDetail = detail != null && (detail != Detail.ONBOARDING || state.uiPreferences.onboardingCompleted)
+    val scope = rememberCoroutineScope()
+    fun selectTab(next: Tab, showChannelHint: Boolean = false) {
+        if (showChannelHint || next.ordinal != pager.settledPage) switchChannel = showChannelHint
+        scope.launch {
+            if (motion) pager.animateScrollToPage(next.ordinal, animationSpec = pageTurn)
+            else pager.scrollToPage(next.ordinal)
+        }
+    }
+    LaunchedEffect(pager) {
+        var previous = pager.settledPage
+        snapshotFlow { pager.settledPage }.collect { page ->
+            if (previous == Tab.CONNECTION.ordinal && page != previous) switchChannel = false
+            previous = page
+        }
+    }
+    LaunchedEffect(detail, motion) {
+        val route = detail
+        if (route != null) presentedDetail = route
+        val target = if (route == null) 0f else 1f
+        if (motion) detailReveal.animateTo(target, pageTurn) else detailReveal.snapTo(target)
+        if (route == null) presentedDetail = null
+    }
+    val latestMessage = state.message
+    val notice = remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(latestMessage) {
+        if (!latestMessage.isNullOrBlank()) {
+            notice.value = latestMessage.takeIf { it.firstOrNull()?.code in 0x4e00..0x9fff }
+                ?: "操作未完成，请重试"
+            MimiWireRuntime.state.update { if (it.message == latestMessage) it.copy(message = null) else it }
+        }
+    }
+    LaunchedEffect(notice.value) {
+        val message = notice.value ?: return@LaunchedEffect
+        snackbar.showSnackbar(message)
+        notice.value = null
+    }
+    LaunchedEffect(state.micPeerNotice) {
+        state.micPeerNotice?.let { snackbar.showSnackbar(it) }
+    }
 
-    Scaffold(topBar = {
-        TopAppBar(title = { Text("MimiWire", fontWeight = FontWeight.SemiBold) }, actions = {
-            TextButton(onClick = { health = true }) { Text("健康检查") }
-            TextButton(onClick = { settings = true }) { Text("设置") }
-        })
-    }) { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            LinkCard(state, onListen, { qr = true }, onBluetoothPermission)
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("手机媒体声音 → 电脑扬声器", style = MaterialTheme.typography.titleMedium)
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = !useRoot, onClick = { useRoot = false }, label = { Text("标准捕获 (免 Root)") }, enabled = !sharing)
-                        FilterChip(selected = useRoot, onClick = { useRoot = true }, label = { Text("Root 专业捕获 (免弹窗/抗锁屏)") }, enabled = !sharing && state.rootAvailable == true)
-                    }
-                    if (state.rootAvailable == false) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("未检测到 Root 权限，当前仅支持标准捕获。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            TextButton(onClick = onRecheckRoot) { Text("重新检测 Root") }
-                        }
-                    }
-                    Text(captureMessage(state))
-                    LevelMeter(state.meter)
-                    Button(onClick = {
-                        if (sharing && state.mode == CaptureMode.RootSubmix) onRootCapture(false)
-                        else if (useRoot && !sharing) onRootCapture(true)
-                        else onCapture(!sharing)
-                    }, enabled = sharing || !useRoot || state.rootAvailable == true) { Text(if (sharing) "停止媒体共享" else "开始共享手机媒体") }
-                    Setting(if (state.sourceMutedActive) "自动静音手机扬声器（已静音）" else "自动静音手机扬声器", state.mute, onMute)
-                    val sourceMuteHint = state.sourceMuteHint
-                    if (!sourceMuteHint.isNullOrBlank()) {
-                        Text(sourceMuteHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (state.hasLegacyVolumeRecord) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = onRestoreLegacyVolume) { Text("恢复当前设备音量") }
-                            TextButton(onClick = onDismissLegacyVolume) { Text("清除旧记录") }
-                        }
-                    }
-                    HorizontalDivider()
-                    Setting("440 Hz 本机测试音", state.tone, onTone)
-                }
-            }
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("电脑系统声音 → 手机扬声器", style = MaterialTheme.typography.titleMedium)
-                    Text(when (state.stream2Flow) {
-                        StreamFlow.Off -> "未开启"
-                        StreamFlow.WaitingAuth, StreamFlow.Starting -> "等待电脑推流"
-                        StreamFlow.ActiveSilent -> "电脑音频静音中"
-                        StreamFlow.ActiveAudible -> "正在播放电脑声音"
-                        StreamFlow.ErrorRecoverable -> "播放异常"
-                    })
-                    LevelMeter(state.stream2Meter)
-                    Setting("静音电脑声音", state.stream2Muted, onStream2Mute)
-                    VolumeControl("电脑声音音量", state.stream2Volume, onStream2Volume, onStream2VolumeFinished)
-                    if (state.stream2Flow != StreamFlow.Off) {
-                        TextButton(onClick = onStream2Stop) { Text("停止电脑播放") }
-                        state.stream2Stats?.let { Text(String.format(Locale.ROOT, "缓冲水位 %.1f ms · 漂移 %.1f ppm · 欠载 %d · PLC 帧 %d", it.actualBufMs, it.driftPpm, it.underruns, it.plcFrames), style = MaterialTheme.typography.bodySmall) }
-                    }
-                }
-            }
-            Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("手机麦克风 → 电脑虚拟麦克风", style = MaterialTheme.typography.titleMedium)
-                val micActive = state.micFlow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)
-                Text(when {
-                    state.micAuth == CaptureAuth.Denied -> "需要麦克风权限"
-                    state.micFlow == StreamFlow.Starting -> "正在采集麦克风"
-                    state.micFlow == StreamFlow.ActiveSilent -> "麦克风无声"
-                    state.micFlow == StreamFlow.ActiveAudible -> "麦克风传输中"
-                    else -> "麦克风未开启"
-                })
-                LevelMeter(state.micMeter)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = processing == "voice", onClick = { processing = "voice" }, label = { Text("语音降噪 (Voice)") }, enabled = !micActive)
-                    FilterChip(selected = processing == "raw", onClick = { processing = "raw" }, label = { Text("原始无处理 (Raw)") }, enabled = !micActive)
-                }
-                Button(onClick = { onMic(!micActive, processing) }) { Text(if (micActive) "停止麦克风" else "开启麦克风") }
-                val context = LocalContext.current
-                if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    TextButton(onClick = { openAppDetails(context) }) { Text("打开系统设置授予麦克风权限") }
-                }
-            } }
-            Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("电脑麦克风 → 手机监听 / 内录", style = MaterialTheme.typography.titleMedium)
-                Text("实时监听与本地 WAV 内录（非 Root 安卓无法向微信等第三方 App 注入系统级虚拟麦）",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(when (state.stream4Flow) {
-                    StreamFlow.Off -> "未开启"
-                    StreamFlow.WaitingAuth, StreamFlow.Starting -> "等待电脑麦推流"
-                    StreamFlow.ActiveSilent -> "电脑麦静音中"
-                    StreamFlow.ActiveAudible -> "正在监听电脑麦克风"
-                    StreamFlow.ErrorRecoverable -> "监听异常"
-                })
-                LevelMeter(state.stream4Meter)
-                Setting("静音电脑麦监听", state.stream4Muted, onStream4Mute)
-                VolumeControl("电脑麦监听音量", state.stream4Volume, onStream4Volume, onStream4VolumeFinished)
-                if (state.stream4Flow != StreamFlow.Off) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { onStream4Record(state.stream4RecordingPath == null) }) {
-                            Text(if (state.stream4RecordingPath != null) "停止 WAV 录制" else "录制为 WAV")
-                        }
-                        TextButton(onClick = onStream4Stop) { Text("停止监听") }
-                    }
-                    state.stream4RecordingPath?.let {
-                        Text("录制中：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                    state.stream4Stats?.let { Text(String.format(Locale.ROOT, "缓冲水位 %.1f ms · 漂移 %.1f ppm · 欠载 %d · PLC 帧 %d", it.actualBufMs, it.driftPpm, it.underruns, it.plcFrames), style = MaterialTheme.typography.bodySmall) }
-                }
-            } }
-            Presets(state, onPreset)
-            state.message?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+    fun openQr() {
+        if (state.connected) disconnectToScan = true else scanner = true
+    }
+    LaunchedEffect(scanAfterDisconnect, state.connected, state.listening) {
+        if (scanAfterDisconnect && !state.connected && !state.listening) {
+            scanAfterDisconnect = false
+            scanner = true
         }
     }
-    if (settings) {
-        ModalBottomSheet(onDismissRequest = { settings = false }) {
-            SettingsSheet(state, onDiagnostic, onQr = { settings = false; qr = true }, onForget = { forgetting = true })
+    LaunchedEffect(state.sasAttemptId) {
+        if (state.sasAttemptId != null) scanner = false
+    }
+    BackHandler(canCloseDetail && !motion) { detail = null }
+    PredictiveBackHandler(canCloseDetail && motion) { events ->
+        collectDetailPredictiveBack(
+            events = events,
+            currentDetail = { detail },
+            initialReveal = { detailReveal.value },
+            snapReveal = { value -> detailReveal.snapTo(value) },
+            onCommitClose = { detail = null },
+            onCancelRestore = { scope.launch { detailReveal.animateTo(1f, pageTurn) } },
+        )
+    }
+
+    Scaffold(
+        containerColor = surface,
+        contentWindowInsets = WindowInsets.safeDrawing,
+    ) { insets ->
+        Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+            BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+                val side = if (maxWidth >= 600.dp) 24.dp else 16.dp
+                val detailParallax = if (motion && !showNav) Modifier.graphicsLayer {
+                    translationX = -size.width * .26f * detailReveal.value
+                } else Modifier
+                Box(Modifier.fillMaxSize().then(detailParallax)
+                    .then(if (showNav) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })) {
+                    HorizontalPager(
+                        state = pager,
+                        modifier = Modifier.fillMaxSize().clipToBounds(),
+                        userScrollEnabled = showNav,
+                        flingBehavior = PagerDefaults.flingBehavior(pager, snapAnimationSpec = if (motion) pageTurn else snap()),
+                        key = { Tab.entries[it].name },
+                    ) { index ->
+                        val page = Tab.entries[index]
+                        pages.SaveableStateProvider(page.name) {
+                            val scroll = rememberScrollState()
+                            Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopCenter) {
+                                CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                                    Column(
+                                        Modifier.widthIn(max = 840.dp).fillMaxWidth()
+                                            .springOverscroll(enabled = motion)
+                                            .verticalScroll(scroll)
+                                            .padding(horizontal = side).padding(top = expandedHeadingHeight, bottom = 148.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        CompositionLocalProvider(LocalPageVisible provides (showNav && index == pager.currentPage)) {
+                                            when (page) {
+                                                Tab.HOME -> HomeScreen(state, activity, permissions, ::openQr,
+                                                    onQuality = { selectTab(Tab.QUALITY) },
+                                                    onChangeChannel = { selectTab(Tab.CONNECTION, showChannelHint = true) })
+                                                Tab.CONNECTION -> ConnectionScreen(state, activity, permissions, switchChannel, ::openQr)
+                                                Tab.QUALITY -> QualityScreen(state, activity)
+                                                Tab.SETTINGS -> SettingsScreen(state, activity, permissions,
+                                                    onHealth = { detail = Detail.HEALTH },
+                                                    onAbout = { detail = Detail.ABOUT },
+                                                    onOnboarding = {
+                                                        pages.removeState(Detail.ONBOARDING.name)
+                                                        detail = Detail.ONBOARDING
+                                                    })
+                                            }
+                                        }
+                                    }
+                                }
+                                val collapsePx = with(LocalDensity.current) { (expandedHeadingHeight - 56.dp).toPx() }
+                                val collapse by remember(scroll, collapsePx) {
+                                    derivedStateOf { (scroll.value / collapsePx).coerceIn(0f, 1f) }
+                                }
+                                CollapsingHeading(page.title, collapse, side, surface) {
+                                    if (page == Tab.HOME) HomeHeadingActions(state, activity, permissions) { detail = Detail.HEALTH }
+                                }
+                            }
+                        }
+                    }
+                    if (!playful) Canvas(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp)) {
+                        drawRect(Brush.verticalGradient(listOf(Color.Transparent, surface)))
+                    }
+                    val navSide = if (playful) side + 12.dp else side
+                    Box(Modifier.align(Alignment.BottomCenter).widthIn(max = if (playful) 476.dp else 600.dp)
+                        .fillMaxWidth().padding(horizontal = navSide).padding(bottom = 26.dp)) {
+                        val tabs = bottomBarTabs(permissions, state)
+                        if (playful) {
+                            LiquidBottomBar(pager, tabs, enabled = showNav) { next ->
+                                if (next != pager.settledPage) switchChannel = false
+                            }
+                        } else {
+                            BottomNav(pager, tabs, enabled = showNav) { selectTab(Tab.entries[it]) }
+                        }
+                    }
+                    if (!showNav && motion) Canvas(Modifier.matchParentSize()) {
+                        drawRect(Color.Black.copy(alpha = .14f * detailReveal.value))
+                    }
+                }
+                if (!showNav) Box(Modifier.matchParentSize()
+                    .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } })
+                val page = if (motion) presentedDetail else detail
+                if (page != null) pages.SaveableStateProvider(page.name) {
+                    val edgeShadow = if (motion) Modifier.drawWithContent {
+                        val width = 22.dp.toPx()
+                        val edge = Offset(-width, 0f)
+                        drawRect(Brush.horizontalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .20f * detailReveal.value)),
+                            startX = edge.x, endX = 0f), topLeft = edge, size = Size(width, size.height))
+                        drawContent()
+                    } else Modifier
+                    Box(
+                        Modifier.fillMaxSize()
+                            .graphicsLayer { translationX = if (motion) size.width * (1f - detailReveal.value) else 0f }
+                            .then(edgeShadow).background(surface)
+                            .then(if (detail == page) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        if (page == Detail.ONBOARDING) {
+                            OnboardingScreen(onFinish = {
+                                if (!state.uiPreferences.onboardingCompleted) {
+                                    MimiWireRuntime.updateUiPreferences(activity) { it.copy(onboardingCompleted = true) }
+                                }
+                                detail = null
+                            })
+                        } else CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                            Column(
+                                Modifier.widthIn(max = 840.dp).fillMaxWidth()
+                                    .springOverscroll(enabled = motion)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = side).padding(top = 16.dp, bottom = 24.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                CompositionLocalProvider(LocalPageVisible provides (page == detail)) {
+                                    when (page) {
+                                        Detail.HEALTH -> HealthScreen(permissions, state.uiPreferences.hideBackgroundGuide,
+                                            activity) { detail = null }
+                                        Detail.ABOUT -> AboutScreen(activity) { detail = null }
+                                        Detail.ONBOARDING -> Unit
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = if (showNav) 98.dp else 8.dp))
         }
     }
-    if (qr) QrPairingSheet(onDismiss = { qr = false }, onQr = onQr)
-    if (health) HealthCheckSheet(onDismiss = { health = false })
-    if (forgetting) {
-        AlertDialog(onDismissRequest = { forgetting = false }, title = { Text("清除已配对电脑？") },
-            text = { Text("当前连接将断开，再次连接时需要重新配对。") },
-            confirmButton = { TextButton(onClick = { forgetting = false; onForgetPeers() }) { Text("清除") } },
-            dismissButton = { TextButton(onClick = { forgetting = false }) { Text("取消") } })
-    }
-    state.sas?.let { challenge ->
-        AlertDialog(
-            onDismissRequest = { challenge.resolve(false) },
-            title = { Text("与电脑配对") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text("请核对电脑上显示的配对码。")
-                    Text(challenge.code, fontFamily = FontFamily.Monospace, letterSpacing = 4.sp,
-                        style = MaterialTheme.typography.headlineMedium)
-                }
+    if (scanner && !state.connected && state.sas == null) {
+        QrPairingSheet(
+            onDismiss = { scanner = false },
+            onQr = activity::armQr,
+            onRead = {
+                scanner = false
+                detail = null
+                selectTab(Tab.CONNECTION)
             },
-            confirmButton = { Button(onClick = { challenge.resolve(true) }) { Text("配对码一致") } },
-            dismissButton = { TextButton(onClick = { challenge.resolve(false) }) { Text("拒绝") } },
+            cameraPermission = permissions.camera,
         )
+    }
+    if (disconnectToScan) {
+        AlertDialog(
+            onDismissRequest = { disconnectToScan = false },
+            title = { Text("断开后扫码配对？") },
+            text = { Text("当前音频会停止。") },
+            confirmButton = { TextButton(onClick = {
+                disconnectToScan = false
+                scanAfterDisconnect = true
+                activity.listen(false)
+            }) { Text("断开并扫码") } },
+            dismissButton = { TextButton(onClick = { disconnectToScan = false }) { Text("取消") } },
+        )
+    }
+    SasDialog(state, activity::decideSas)
+}
+
+@Composable
+private fun CollapsingHeading(
+    title: String, fraction: Float, side: Dp, surface: Color, actions: @Composable RowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val height = 56.dp + (expandedHeadingHeight - 56.dp) * (1f - fraction)
+    val fill = lerp(surface, colors.surfaceContainer, fraction)
+    Box(Modifier.fillMaxWidth().height(height).background(fill), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.widthIn(max = 840.dp).fillMaxSize().padding(horizontal = side)) {
+            val style = pageTitle.copy(fontSize = (34f - 13f * fraction).sp, lineHeight = (42f - 14f * fraction).sp)
+            Text(title, modifier = Modifier.align(BiasAlignment(fraction - 1f, 1f - fraction))
+                .padding(bottom = 7.dp * (1f - fraction)).semantics { heading() },
+                style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.align(Alignment.TopEnd).height(56.dp), verticalAlignment = Alignment.CenterVertically, content = actions)
+        }
     }
 }
 
 @Composable
-private fun LinkCard(state: Dashboard, onListen: (Boolean) -> Unit, onQr: () -> Unit, onBluetoothPermission: () -> Unit) {
-    val context = LocalContext.current
-    val status = when {
-        state.stats?.degraded == true -> "链路拥塞"
-        state.link.state == "Handshaking" -> "正在验证电脑"
-        state.link.state == "Connected" -> "电脑已连接"
-        state.listening -> "等待电脑连接"
-        else -> "监听已停止"
+private fun bottomBarTabs(health: HealthStatus, state: Dashboard): List<BottomBarTab> {
+    val colors = MaterialTheme.colorScheme
+    return Tab.entries.map { tab ->
+        val dot = when (tab) {
+            Tab.CONNECTION -> if (state.pairedPeers.isEmpty() || !health.bluetooth.ok) colors.tertiary else null
+            Tab.SETTINGS -> when {
+                health.critical -> colors.error
+                health.passed < health.total || state.hasLegacyVolumeRecord || state.sourceMuteRestorePending ||
+                    state.sourceMuteCleanupPending -> colors.tertiary
+                else -> null
+            }
+            else -> null
+        }
+        BottomBarTab(tab.label, tab.icon, dot)
     }
-    val mode = when {
-        state.link.telemetry == "bt_rfcomm" -> "蓝牙 · RFCOMM"
-        state.link.mode == TransportMode.STREAM_MULTIPLEX -> "USB · ADB"
-        state.link.mode == TransportMode.LAN_SPLIT_UDP -> if (state.link.udpBound) "局域网 · UDP" else "局域网 · 等待 UDP"
-        else -> null
-    }
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(status, style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer)
-                if (mode != null) {
-                    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surface) {
-                        Text(mode, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelMedium)
+}
+
+@Composable
+private fun BottomNav(pager: PagerState, tabs: List<BottomBarTab>, enabled: Boolean, onSelect: (Int) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val shape = CircleShape
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val fill by mimiColor(colors.surfaceContainer.copy(alpha = .96f), "nav surface")
+    val selectedFill by mimiColor(colors.secondaryContainer, "nav selection")
+    BoxWithConstraints(Modifier.fillMaxWidth().height(64.dp).shadow(5.dp, shape)
+        .clip(shape).border(1.dp, colors.outlineVariant.copy(alpha = .68f), shape)) {
+        val cell = maxWidth / tabs.size
+        val pillWidth = minOf(76.dp, cell - 6.dp)
+        Box(Modifier.matchParentSize().background(fill))
+        Box(Modifier.align(Alignment.CenterStart).width(pillWidth).height(48.dp).graphicsLayer {
+            val page = pager.currentPage + pager.currentPageOffsetFraction
+            val x = (cell * page + (cell - pillWidth) / 2).toPx()
+            translationX = if (rtl) -x else x
+        }.background(selectedFill, shape))
+        Row(Modifier.fillMaxSize().selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+            tabs.forEachIndexed { index, tab ->
+                val active = pager.currentPage == index
+                val tint by mimiColor(if (active) colors.onSecondaryContainer else colors.onSurfaceVariant, "tab content")
+                Box(Modifier.weight(1f).fillMaxHeight()
+                    .selectable(active, enabled = enabled, role = Role.Tab, onClick = { onSelect(index) })
+                    .semantics { if (tab.dot != null) contentDescription = tab.accessibilityLabel },
+                    contentAlignment = Alignment.Center) {
+                    Box(Modifier.width(pillWidth).height(48.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Glyph(tab.icon, tint = tint, size = 20.dp)
+                            Text(tab.label, fontSize = 11.sp, lineHeight = 13.sp, color = tint)
+                        }
+                        if (tab.dot != null) Box(Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 8.dp)
+                            .size(7.dp).background(tab.dot, CircleShape))
                     }
                 }
             }
-            val endpoints = if (state.addresses.isEmpty()) "${state.address}:$TCP_PORT"
-            else state.addresses.joinToString(" · ", postfix = " · TCP $TCP_PORT") { "${it.label}: ${it.address}" }
-            Text(endpoints, fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onPrimaryContainer)
-            state.link.peer?.let { Text(it, color = MaterialTheme.colorScheme.onPrimaryContainer) }
-            if (state.listening) {
-                Text(if (state.bluetoothListening) "蓝牙 RFCOMM 监听中" else "蓝牙未就绪（需开启蓝牙并授予附近设备权限）", style = MaterialTheme.typography.bodySmall)
-                if (!state.bluetoothListening) {
-                    val needPerm = Build.VERSION.SDK_INT >= 31 &&
-                        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-                    TextButton(onClick = onBluetoothPermission) { Text(if (needPerm) "授予蓝牙权限" else "重试蓝牙监听") }
+        }
+    }
+}
+
+internal suspend fun <T : Any> collectDetailPredictiveBack(
+    events: kotlinx.coroutines.flow.Flow<BackEventCompat>,
+    currentDetail: () -> T?,
+    initialReveal: () -> Float,
+    snapReveal: suspend (Float) -> Unit,
+    onCommitClose: (T) -> Unit,
+    onCancelRestore: (T) -> Unit,
+) {
+    val openDetail = currentDetail()
+    val initial = if (openDetail != null) initialReveal() else 0f
+    try {
+        events.collect { event ->
+            if (openDetail != null && currentDetail() == openDetail) {
+                snapReveal(initial * (1f - event.progress.coerceIn(0f, 1f)))
+            }
+        }
+        if (openDetail != null && currentDetail() == openDetail) {
+            onCommitClose(openDetail)
+        }
+    } catch (cancelled: CancellationException) {
+        if (openDetail != null && currentDetail() == openDetail) {
+            onCancelRestore(openDetail)
+        }
+        throw cancelled
+    }
+}
+
+private fun Modifier.springOverscroll(enabled: Boolean): Modifier = composed {
+    if (!enabled) return@composed this
+    val scope = rememberCoroutineScope()
+    val overscroll = remember { Animatable(0f) }
+    val maxPullPx = with(LocalDensity.current) { 48.dp.toPx() }
+    val maxImpulsePx = with(LocalDensity.current) { 28.dp.toPx() }
+    val rebound = remember { spring<Float>(dampingRatio = 0.86f, stiffness = 480f) }
+    val flingRebound = remember { spring<Float>(dampingRatio = 0.82f, stiffness = 420f) }
+    val compression = remember { tween<Float>(90, easing = LinearOutSlowInEasing) }
+    val connection = remember(scope, maxPullPx, maxImpulsePx) {
+        object : NestedScrollConnection {
+            private var reboundJob: Job? = null
+            private var touchId = 0L
+            private var flingTouchId = 0L
+
+            fun interruptRebound() {
+                touchId++
+                if (reboundJob?.isActive == true) {
+                    reboundJob?.cancel()
+                    snapPull(0f)
                 }
             }
-            TextButton(onClick = { onListen(!state.listening) }) {
-                Text(if (state.listening) "停止监听" else "启动监听")
+
+            private fun snapPull(value: Float) {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { overscroll.snapTo(value) }
             }
-            if (state.listening && state.link.state != "Connected") {
-                TextButton(onClick = { onListen(true) }) { Text("允许 SAS 配对 (2 分钟)") }
-                TextButton(onClick = onQr) { Text("扫码配对") }
+
+            private fun damped(delta: Float): Float {
+                val cur = overscroll.value
+                val ratio = (abs(cur) / maxPullPx).coerceIn(0f, 1f)
+                val resistance = (1f - ratio) * (1f - ratio) * 0.42f
+                return (cur + delta * resistance).coerceIn(-maxPullPx, maxPullPx)
             }
-        }
-    }
-}
 
-@Composable
-private fun VolumeControl(
-    label: String,
-    value: Float,
-    onChange: (Float) -> Unit,
-    onChangeFinished: () -> Unit = {},
-) {
-    Column {
-        Text("$label：${(value * 100f).roundToInt()}%", style = MaterialTheme.typography.bodyMedium)
-        Slider(
-            value = value.coerceIn(0f, 2f),
-            onValueChange = onChange,
-            onValueChangeFinished = onChangeFinished,
-            valueRange = 0f..2f,
-        )
-    }
-}
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.y == 0f) return Offset.Zero
+                val cur = overscroll.value
+                if ((cur > 0f && available.y < 0f) || (cur < 0f && available.y > 0f)) {
+                    val next = if (cur > 0f) (cur + available.y).coerceAtLeast(0f)
+                        else (cur + available.y).coerceAtMost(0f)
+                    val consumed = next - cur
+                    snapPull(next)
+                    return Offset(0f, consumed)
+                }
+                return Offset.Zero
+            }
 
-@Composable
-private fun Setting(label: String, checked: Boolean, change: (Boolean) -> Unit, enabled: Boolean = true) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        Switch(checked, change, modifier = Modifier.semantics { contentDescription = label }, enabled = enabled)
-    }
-}
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    val next = damped(available.y)
+                    snapPull(next)
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
 
-@Composable
-private fun LevelMeter(meter: CaptureMeter?) {
-    var left by rememberSaveable { mutableFloatStateOf(0f) }
-    var right by rememberSaveable { mutableFloatStateOf(0f) }
-    LaunchedEffect(meter) {
-        if (meter == null) {
-            left = 0f
-            right = 0f
-        } else while (true) {
-            left = meter.peakLeft
-            right = meter.peakRight
-            delay(33)
-        }
-    }
-    Level("左", left)
-    Level("右", right)
-}
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                flingTouchId = touchId
+                if (abs(overscroll.value) > 0.5f) {
+                    reboundJob = scope.launch(start = CoroutineStart.UNDISPATCHED) { overscroll.animateTo(0f, rebound) }
+                    return Velocity(0f, available.y)
+                }
+                return Velocity.Zero
+            }
 
-@Composable
-private fun Level(label: String, peak: Float) {
-    val db = 20 * log10(peak.coerceAtLeast(0.000001f))
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        LinearProgressIndicator(progress = { ((db + 72) / 72).coerceIn(0f, 1f) }, modifier = Modifier.weight(1f))
-        Text(if (db <= -72) "−∞ dBFS" else String.format(Locale.ROOT, "%.0f dBFS", db),
-            style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
-    }
-}
-
-@Composable
-private fun Diagnostics(state: Dashboard) {
-    val stats = state.stats
-    val rtt = stats?.rttUs?.takeIf { it >= 0 }?.let { String.format(Locale.ROOT, "%.1f ms", it / 1000.0) } ?: "—"
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Metric("RTT", rtt)
-        Metric("已发送", stats?.sent?.toString() ?: "—")
-        Metric("过期丢帧", stats?.expired?.toString() ?: "—")
-        Metric("码率", if (state.meter != null && stats != null) "$BITRATE_KBPS kbps" else "—")
-    }
-}
-
-@Composable
-private fun Metric(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
-    }
-}
-
-@Composable
-private fun SettingsSheet(state: Dashboard, onDiagnostic: (Boolean) -> Unit, onQr: () -> Unit, onForget: () -> Unit) {
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("设置", style = MaterialTheme.typography.titleLarge)
-        Setting("诊断时捕获本应用音频", !state.excludeSelf, onDiagnostic,
-            enabled = state.meter == null && state.auth != CaptureAuth.AwaitingUserConsent && state.stream2Flow == StreamFlow.Off)
-        Text("开启后，下次共享可将本机测试音传给电脑。",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        HorizontalDivider()
-        Text("配对方式说明", style = MaterialTheme.typography.titleSmall)
-        TextButton(onClick = onQr) { Text("扫码配对") }
-        TextButton(onClick = onForget) { Text("清除已配对电脑") }
-        Box(Modifier.size(4.dp))
-    }
-}
-
-private fun captureMessage(state: Dashboard) = when (state.auth) {
-    CaptureAuth.AuthorizedPersistent -> "Root 专业捕获中（锁屏不断流）"
-    CaptureAuth.ShellDaemonStarting -> "正在启动 Root 捕获守护进程…"
-    CaptureAuth.RootUnavailable -> "Root 权限不可用"
-    else -> when (state.flow) {
-        StreamFlow.WaitingAuth -> "等待授权"
-        StreamFlow.Starting -> "正在启动捕获"
-        StreamFlow.ActiveSilent -> "捕获已启动，当前未检测到声音"
-        StreamFlow.ActiveAudible -> if (state.link.state == "Connected" &&
-            (state.link.mode == TransportMode.STREAM_MULTIPLEX || state.link.udpBound)) "音频传输中" else "捕获已启动，等待电脑连接"
-        StreamFlow.ErrorRecoverable -> "音频捕获已停止"
-        StreamFlow.Off -> "等待开始共享"
-    }
-}
-
-@Composable
-private fun Presets(state: Dashboard, onPreset: (Int, StreamAudioConfig) -> Unit) {
-    val udp = state.link.mode == TransportMode.LAN_SPLIT_UDP
-    val audio = LocalContext.current.getSystemService(android.media.AudioManager::class.java)
-    val bluetooth = state.link.telemetry == "bt_rfcomm" || audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any {
-        it.type in setOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER)
-    }
-    val configs = listOf(
-        "超低延迟" to StreamAudioConfig(opusApp = "lowdelay", frameMs = if (bluetooth) 20 else if (udp) 10 else 5, bitrateKbps = 112, redDepth = if (udp) 1 else 0),
-        "均衡推荐" to StreamAudioConfig(frameMs = if (bluetooth) 20 else 10, redDepth = if (udp) 1 else 0),
-        "高保真音乐" to StreamAudioConfig(frameMs = 20, bitrateKbps = 320, redDepth = if (udp) 1 else 0),
-        "未压缩 PCM" to StreamAudioConfig(codec = "pcm16", frameMs = 5, redDepth = 0),
-        "蓝牙抗卡顿" to StreamAudioConfig(frameMs = 20, bitrateKbps = 112, redDepth = 0),
-    )
-    Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("音质预设与实时诊断", style = MaterialTheme.typography.titleMedium)
-        val config = state.activeConfig
-        Text("${config.codec.uppercase(Locale.ROOT)} · ${config.bitrateKbps} kbps · ${config.frameMs} ms · RED ${config.redDepth}")
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            configs.forEach { (label, value) ->
-                FilterChip(selected = config == value, enabled = state.link.state == "Connected" && !(label == "未压缩 PCM" && bluetooth), onClick = {
-                    if (state.flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(1, value)
-                    if (state.stream2Flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(2, value)
-                    if (state.micFlow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(3, value)
-                    if (state.stream4Flow in setOf(StreamFlow.Starting, StreamFlow.ActiveSilent, StreamFlow.ActiveAudible)) onPreset(4, value)
-                }, label = { Text(label) })
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (flingTouchId != touchId || reboundJob?.isActive == true) return Velocity.Zero
+                if (abs(available.y) > 80f) {
+                    val impulse = (available.y / 65f).coerceIn(-maxImpulsePx, maxImpulsePx)
+                    reboundJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        overscroll.animateTo(impulse, compression)
+                        overscroll.animateTo(0f, flingRebound)
+                    }
+                    return Velocity(0f, available.y)
+                }
+                if (overscroll.value != 0f) {
+                    reboundJob = scope.launch(start = CoroutineStart.UNDISPATCHED) { overscroll.animateTo(0f, rebound) }
+                }
+                return Velocity.Zero
             }
         }
-        if (bluetooth) Text("蓝牙连接时不支持未压缩 PCM，推荐使用蓝牙抗卡顿档。", style = MaterialTheme.typography.bodySmall)
-        Diagnostics(state)
-    } }
+    }
+    this.pointerInput(connection) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            connection.interruptRebound()
+        }
+    }.nestedScroll(connection).graphicsLayer { translationY = overscroll.value }
 }

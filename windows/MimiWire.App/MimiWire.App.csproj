@@ -1,14 +1,24 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Version>1.1.0</Version><AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <Version>2.0.0</Version><AssemblyVersion>2.0.0.0</AssemblyVersion><FileVersion>2.0.0.0</FileVersion>
     <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.22621.0</SupportedOSPlatformVersion><Platforms>x64</Platforms><PlatformTarget>x64</PlatformTarget><RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI><EnableMsixTooling>true</EnableMsixTooling><WindowsPackageType>None</WindowsPackageType><WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained><SelfContained>true</SelfContained>
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <SatelliteResourceLanguages>zh-Hans;zh-CN;en-US</SatelliteResourceLanguages>
+    <ApplicationIcon>..\MimiWire.Launcher\MimiWire.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" /><PackageReference Include="H.NotifyIcon.WinUI" Version="2.4.1" /><PackageReference Include="QRCoder" Version="1.6.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" /><PackageReference Include="QRCoder" Version="1.6.0" />
     <ProjectReference Include="..\MimiWire.Core\MimiWire.Core.csproj" AdditionalProperties="BaseIntermediateOutputPath=$(MSBuildThisFileDirectory)obj\Core\;BaseOutputPath=$(MSBuildThisFileDirectory)bin\Core\;DefaultItemExcludes=**/obj/**%3B**/bin/**" />
   </ItemGroup>
+  <!-- WinAppSDK copies native MUI files as content, outside the .NET satellite assembly filter. -->
+  <Target Name="FilterWindowsAppSdkMuiLanguages" AfterTargets="AddMicrosoftWindowsAppSDKPayloadFilesFromComponents"
+          Condition="'$(SatelliteResourceLanguages)' != ''">
+    <ItemGroup>
+      <None Remove="@(None)" Condition="'%(None.Extension)' == '.mui' and
+        !$([System.Text.RegularExpressions.Regex]::IsMatch('%(None.Link)', '^(?i:zh-Hans|zh-CN|en-US)[\\/]'))" />
+    </ItemGroup>
+  </Target>
 </Project>
 

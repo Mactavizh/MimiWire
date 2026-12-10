@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
+using MimiWire.Core.Config;
+using MimiWire.Core.Session;
 using MimiWire.Core.Transport;
 using static MimiWire.Core.Audio.WasapiInterop;
 
@@ -8,11 +10,15 @@ namespace MimiWire.Core.Audio;
 public enum OutputEndpointState { Ready, FollowingDefault, EndpointMissing }
 
 public sealed record RenderEndpoint(string EndpointId, string FriendlyName, bool IsDefault,
-    uint MixSampleRate, ushort MixChannels);
+    uint MixSampleRate, ushort MixChannels)
+{
+    internal string? AdapterName { get; init; }
+}
 
 public sealed record VirtualMicCable(RenderEndpoint RenderEndpoint, string? PairedCaptureHint, bool IsKnownVirtualCable);
 
-internal sealed record EndpointStatus(OutputEndpointState State, RenderEndpoint? Endpoint, string? Detail = null);
+internal sealed record EndpointStatus(OutputEndpointState State, RenderEndpoint? Endpoint, string? Detail = null,
+    S1EndpointLost? S1Loss = null, VirtualMicEndpointState VirtualMicState = VirtualMicEndpointState.NotSelected);
 
 [GeneratedComClass]
 internal sealed unsafe partial class EndpointNotification(AutoResetEvent changed) : IMMNotificationClient
@@ -40,7 +46,7 @@ internal sealed unsafe partial class EndpointNotification(AutoResetEvent changed
     public int OnDeviceAdded(char* id) => Signal();
     public int OnDeviceRemoved(char* id) => Signal();
     public int OnDefaultDeviceChanged(int flow, int role, char* id) => flow == Render && role == Multimedia ? Signal() : 0;
-    public int OnPropertyValueChanged(char* id, PropertyKey key) => 0;
+    public int OnPropertyValueChanged(char* id, PropertyKey key) => Signal();
 }
 
 public sealed unsafe class WasapiRenderer : IDisposable
@@ -48,6 +54,7 @@ public sealed unsafe class WasapiRenderer : IDisposable
     private readonly AudioOutputPump _pump;
     private readonly Action<EndpointStatus> _status;
     private readonly bool _allowDefault;
+    private readonly bool _requireVirtualCable;
     private readonly AutoResetEvent _changes = new(false);
     private readonly AutoResetEvent _audio = new(false);
     private readonly object _settings = new();
@@ -56,12 +63,16 @@ public sealed unsafe class WasapiRenderer : IDisposable
     private TaskCompletionSource? _selection;
     private Exception? _terminalError;
     private int _stopping;
+    private ExplicitOutputDisconnectBehavior _disconnectBehavior;
 
-    internal WasapiRenderer(AudioOutputPump pump, Action<EndpointStatus> status, bool allowDefault = true)
+    internal WasapiRenderer(AudioOutputPump pump, Action<EndpointStatus> status, bool allowDefault = true,
+        bool requireVirtualCable = false, ExplicitOutputDisconnectBehavior disconnectBehavior = ExplicitOutputDisconnectBehavior.Stop)
     {
         _pump = pump;
         _status = status;
         _allowDefault = allowDefault;
+        _requireVirtualCable = requireVirtualCable;
+        _disconnectBehavior = disconnectBehavior;
         _thread = new Thread(Run) { IsBackground = true, Name = "MimiWire WASAPI render" };
         _thread.SetApartmentState(ApartmentState.MTA);
         _thread.Start();
@@ -80,15 +91,17 @@ public sealed unsafe class WasapiRenderer : IDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 string name = endpoint.FriendlyName;
-                string? family = VirtualCableNames.FirstOrDefault(pattern => name.Contains(pattern,
-                    StringComparison.OrdinalIgnoreCase));
+                string? family = VirtualCableFamily(endpoint.AdapterName);
                 string? hint = family is null ? null : MatchCapture(name, family, inputs);
                 return new VirtualMicCable(endpoint, hint, family is not null);
             }).ToArray());
         }, ct);
 
     private static readonly string[] VirtualCableNames =
-        ["VB-Audio", "CABLE Input", "Virtual Audio", "VoiceMeeter", "NetEase Virtual", "VAC", "Hi-Fi Cable"];
+        ["VB-Audio", "Virtual Audio Cable", "VoiceMeeter", "NetEase Virtual", "Hi-Fi Cable"];
+
+    internal static string? VirtualCableFamily(string? adapterName) =>
+        VirtualCableNames.FirstOrDefault(pattern => adapterName?.Contains(pattern, StringComparison.OrdinalIgnoreCase) == true);
 
     private static string? MatchCapture(string renderName, string family, List<string> captures)
     {
@@ -149,6 +162,18 @@ public sealed unsafe class WasapiRenderer : IDisposable
         }
     }
 
+    internal void SetDisconnectBehavior(ExplicitOutputDisconnectBehavior behavior)
+    {
+        lock (_settings)
+        {
+            if (_stopping == 0 && _disconnectBehavior != behavior)
+            {
+                _disconnectBehavior = behavior;
+                _changes.Set();
+            }
+        }
+    }
+
     private static IReadOnlyList<RenderEndpoint> Enumerate()
     {
         Check(CoInitializeEx(0, 0));
@@ -196,6 +221,8 @@ public sealed unsafe class WasapiRenderer : IDisposable
         bool registered = false;
         bool initialized = false;
         RenderStream? stream = null;
+        TaskCompletionSource? routeSelection = null;
+        var route = new S1OutputRoute(null);
         try
         {
             Check(CoInitializeEx(0, 0));
@@ -214,44 +241,80 @@ public sealed unsafe class WasapiRenderer : IDisposable
             {
                 string? selected;
                 TaskCompletionSource? selection;
+                ExplicitOutputDisconnectBehavior behavior;
                 lock (_settings)
                 {
                     selected = _endpointId;
                     selection = _selection;
+                    behavior = _disconnectBehavior;
                 }
+                if (selection != routeSelection)
+                {
+                    routeSelection = selection;
+                    route = new S1OutputRoute(selected);
+                }
+                route.ApplyDisconnectBehavior(behavior);
 
                 try
                 {
-                    string? defaultId = _allowDefault ? DefaultId(enumerator) : null;
-                    string? id = selected ?? defaultId;
-                    using var device = OpenDevice(enumerator, id);
-                    if (device.Value is null ||
-                        !string.Equals(id, stream?.Endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
+                    if (_allowDefault)
                     {
-                        stream?.Dispose();
-                        stream = null;
-                        if (device.Value is not null)
-                            stream = new RenderStream(device.Value, defaultId, handles[1]);
+                        string? defaultId = DefaultId(enumerator);
+                        PublishSelection(route.Resolve(defaultId, behavior, id =>
+                        {
+                            SelectDevice(id, defaultId);
+                            return stream?.Endpoint;
+                        }), selection);
                     }
-                    var state = selected is null && _allowDefault ? OutputEndpointState.FollowingDefault :
-                        stream is null ? OutputEndpointState.EndpointMissing : OutputEndpointState.Ready;
-                    _status(new EndpointStatus(state, stream?.Endpoint,
-                        stream is null ? "Selected audio output is unavailable." : null));
-                    selection?.TrySetResult();
+                    else
+                    {
+                        var virtualState = SelectDevice(selected, null);
+                        var state = stream is null ? OutputEndpointState.EndpointMissing : OutputEndpointState.Ready;
+                        PublishSelection(new EndpointStatus(state, stream?.Endpoint,
+                            stream is null ? "Selected audio output is unavailable." : null, VirtualMicState: virtualState), selection);
+                    }
+
+                    VirtualMicEndpointState SelectDevice(string? id, string? currentDefault)
+                    {
+                        using var device = OpenDevice(enumerator, id);
+                        bool recognized = device.Value is not null &&
+                            (!_requireVirtualCable || device.Value is IMMEndpoint endpoint &&
+                                endpoint.GetDataFlow(out int flow) >= 0 && flow == Render &&
+                                VirtualCableFamily(TryGetAdapterName(device.Value)) is not null);
+                        if (!recognized || !string.Equals(id, stream?.Endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            stream?.Dispose();
+                            stream = null;
+                            _pump.ClearPeaks();
+                            if (recognized)
+                            {
+                                try { stream = new RenderStream(device.Value!, currentDefault, handles[1]); }
+                                catch (COMException ex) when (ex.HResult is NotFound or DeviceInvalidated)
+                                { return VirtualMicEndpointState.Disconnected; }
+                            }
+                        }
+                        return id is null ? VirtualMicEndpointState.NotSelected :
+                            device.Value is null ? VirtualMicEndpointState.Disconnected :
+                            recognized ? VirtualMicEndpointState.Ready : VirtualMicEndpointState.Unrecognized;
+                    }
                 }
                 catch (COMException ex)
                 {
                     stream?.Dispose();
                     stream = null;
-                    _status(new EndpointStatus(selected is null && _allowDefault ? OutputEndpointState.FollowingDefault :
-                        OutputEndpointState.EndpointMissing, null, ex.Message));
-                    selection?.TrySetResult();
+                    _pump.ClearPeaks();
+                    if (_allowDefault && !route.FollowsDefault)
+                        route.ExplicitUnavailable(ExplicitOutputDisconnectBehavior.Stop);
+                    var status = _allowDefault ? route.Report(null, ex.Message) :
+                        new EndpointStatus(OutputEndpointState.EndpointMissing, null, ex.Message,
+                            VirtualMicState: selected is null ? VirtualMicEndpointState.NotSelected : VirtualMicEndpointState.Disconnected);
+                    PublishSelection(status, selection);
                 }
 
                 while (Volatile.Read(ref _stopping) == 0)
                 {
                     uint signaled = WaitForMultipleObjects(stream is null ? 1u : 2u, handles, 0,
-                        stream is null ? 1000u : 2000u);
+                        stream is null ? uint.MaxValue : 2000u);
                     if (signaled != 1 || !stream!.Render(_pump))
                     {
                         if (signaled != 0 && stream is not null)
@@ -285,6 +348,17 @@ public sealed unsafe class WasapiRenderer : IDisposable
             Release(enumerator);
             if (initialized) CoUninitialize();
             _pump.ClearPeaks();
+        }
+
+        void PublishSelection(EndpointStatus status, TaskCompletionSource? selection)
+        {
+            lock (_settings)
+            {
+                if (_selection != selection || _stopping != 0)
+                    return;
+                _status(status);
+                selection?.TrySetResult();
+            }
         }
     }
 
@@ -340,9 +414,15 @@ public sealed unsafe class WasapiRenderer : IDisposable
         try
         {
             return new RenderEndpoint(id, name, string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase),
-                mix->SamplesPerSec, mix->Channels);
+                mix->SamplesPerSec, mix->Channels) { AdapterName = TryGetAdapterName(device) };
         }
         finally { Marshal.FreeCoTaskMem((nint)mix); }
+    }
+
+    private static string? TryGetAdapterName(IMMDevice device)
+    {
+        try { return AdapterName(device); }
+        catch (COMException) { return null; }
     }
 
     private sealed class RenderStream : IDisposable

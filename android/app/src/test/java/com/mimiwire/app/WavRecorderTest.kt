@@ -1,12 +1,16 @@
 package com.mimiwire.app
 
 import com.mimiwire.app.audio.WavRecorder
+import com.mimiwire.app.audio.WavRecordingResult
+import com.mimiwire.app.audio.WavRecordingState
+import com.mimiwire.app.audio.WavRecordingStatus
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -67,6 +71,56 @@ class WavRecorderTest {
         assertEquals(44, wav.limit())
         assertEquals(36, wav.getInt(4))
         assertEquals(0, wav.getInt(40))
+    }
+
+    @Test fun publishesSavedAfterClosingAndFlushingAndIgnoresOldCompletion() {
+        val file = temporaryFolder.root.resolve("MimiWire/pc-mic-completion.wav")
+        val idle = WavRecordingStatus()
+        val recording = idle.copy(recordingId = 8, recordingStartedElapsedMs = 500, state = WavRecordingState.RECORDING)
+        val saving = recording.saving(8)
+        assertEquals(WavRecordingState.SAVING, saving.state)
+        assertNull(saving.path)
+        var result: WavRecordingResult? = null
+        var savedDataBytes = -1
+        var completionCount = 0
+        val events = mutableListOf<String>()
+        val recorder = WavRecorder(file, recordingId = 8, recordingStartedElapsedMs = 500,
+            onSaving = { events.add("saving $it") }) {
+            events.add("closed ${it.recordingId}")
+            savedDataBytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(40)
+            result = it
+            completionCount++
+        }
+        recorder.offerPcmFloat(floatArrayOf(0.5f, -0.5f), 2)
+        recorder.stop()
+        recorder.close()
+        recorder.close()
+        assertEquals(500L, recorder.recordingStartedElapsedMs)
+        assertEquals(1, completionCount)
+        assertEquals(listOf("saving 8", "closed 8"), events)
+        assertEquals(4, savedDataBytes)
+        val completion = checkNotNull(result)
+        val saved = saving.completed(completion)
+        assertEquals(WavRecordingState.SAVED, saved.state)
+        assertEquals(file.absolutePath, saved.path)
+        assertNull(saved.error)
+        val newer = recording.copy(recordingId = 9, recordingStartedElapsedMs = 505)
+        assertEquals(newer, newer.completed(completion))
+        assertEquals(newer, newer.saving(8))
+    }
+
+    @Test fun failedWriterReportsErrorWithoutPathAndCannotBeOverwrittenByAnotherCallback() {
+        val file = temporaryFolder.newFile("pc-mic-existing.wav")
+        file.writeText("existing")
+        var result: WavRecordingResult? = null
+        WavRecorder(file, recordingId = 9) { result = it }.close()
+        val recording = WavRecordingStatus(9, 505, WavRecordingState.RECORDING)
+        val failed = recording.completed(checkNotNull(result))
+        assertEquals(WavRecordingState.FAILED, failed.state)
+        assertNotNull(failed.error)
+        assertNull(failed.path)
+        assertEquals("existing", file.readText())
+        assertEquals(failed, failed.completed(WavRecordingResult(9, file.path, null)))
     }
 
     private fun ByteBuffer.fourCc() = ByteArray(4).also { get(it) }.toString(Charsets.US_ASCII)
