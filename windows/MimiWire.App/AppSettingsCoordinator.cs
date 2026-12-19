@@ -180,7 +180,13 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
         AudioSettingsApplyResult applied;
         try { applied = await _apply(state.Settings).ConfigureAwait(false); }
         catch (Exception ex) { applied = new(false, false, ex); }
-        var confirmations = _confirmations();
+        (RemoteConfigConfirmation S1, RemoteConfigConfirmation S3) confirmations;
+        try { confirmations = _confirmations(); }
+        catch (Exception ex)
+        {
+            confirmations = default;
+            applied = applied with { Error = applied.Error ?? ex };
+        }
         var result = new AppSettingsCommitResult(state.Revision, AppSettingsSubmission.Accepted, applied.Saved,
             applied.AppliedLocally, confirmations.S1, confirmations.S3, applied.Error);
         lock (_gate)

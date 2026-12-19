@@ -389,15 +389,24 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _locator = target.Locator;
             _run = run = Task.Run(() => SuperviseAsync(target, autoAcceptSas, qr, ready, lifetime));
         }
-        try { await ready.Task.WaitAsync(ct).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        try
         {
-            await DisconnectAsync(run).ConfigureAwait(false);
-            throw;
+            await Task.WhenAny(ready.Task, run).WaitAsync(ct).ConfigureAwait(false);
+            if (!ready.Task.IsCompleted)
+            {
+                await run.ConfigureAwait(false);
+                throw new IOException("Connection stopped before setup completed.");
+            }
+            await ready.Task.ConfigureAwait(false);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            await DisconnectAsync(run).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw new OperationCanceledException(ct);
         }
         catch
         {
-            await run.ConfigureAwait(false);
+            await run.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             throw;
         }
     }
@@ -593,18 +602,25 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         catch (Exception ex) { failure = ex; }
         finally
         {
-            _pump.Active = false;
-            _pump.ClearPeaks();
-            Publish(s => s with
+            try
             {
-                LinkState = LinkState.Disconnected, PhoneMedia = StreamFlowState.Off, SasCode = null, SasAttemptId = null,
-                SasExpiresAtTimestamp = null,
-                PhoneMic = StreamFlowState.Off,
-                PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent ?
-                    PeerCaptureAuthState.NotRequested : s.PeerCaptureState,
-                PairingState = s.PairingState == PairingState.PairingPending ? PairingState.Unpaired : s.PairingState,
-                ConnectedDevice = null, StatusMessage = failure?.Message ?? "Disconnected"
-            });
+                _pump.Active = false;
+                _pump.ClearPeaks();
+                Publish(s => s with
+                {
+                    LinkState = LinkState.Disconnected, PhoneMedia = StreamFlowState.Off, SasCode = null, SasAttemptId = null,
+                    SasExpiresAtTimestamp = null,
+                    PhoneMic = StreamFlowState.Off,
+                    PeerCaptureState = s.PeerCaptureState == PeerCaptureAuthState.AuthorizedPersistent ?
+                        PeerCaptureAuthState.NotRequested : s.PeerCaptureState,
+                    PairingState = s.PairingState == PairingState.PairingPending ? PairingState.Unpaired : s.PairingState,
+                    ConnectedDevice = null, StatusMessage = failure?.Message ?? "Disconnected"
+                });
+            }
+            catch (Exception)
+            {
+                // A secondary cleanup failure must not replace the connection result.
+            }
             if (failure is not null)
                 ready.TrySetException(failure);
             else
@@ -743,15 +759,15 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _micReceiver.Dispose();
             _receiver.Dispose();
             _connection?.Dispose();
-            lock (_sync)
+            try
             {
-                try { PersistAudioLevelsLocked(); }
-                finally
+                lock (_sync)
                 {
                     _snapshot = _snapshot with { PcSpeakerMutedByMimiWire = false, PcSourceMuteConflictsWithStream1 = false };
-                    _telemetry.Dispose();
+                    PersistAudioLevelsLocked();
                 }
             }
+            finally { await _telemetry.DisposeAsync().ConfigureAwait(false); }
         }
     }
 }

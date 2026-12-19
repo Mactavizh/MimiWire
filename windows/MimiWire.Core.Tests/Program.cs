@@ -27,6 +27,7 @@ internal static partial class Program
             await CheckAudioSettingsAndSessionLevelsAsync();
             await CheckSpeakerMuteControllerAsync();
             await CheckFailureRecoveryAsync();
+            await CheckTelemetryWriterAsync();
             await CheckStageZeroContractsAsync();
             await CheckHandshakeTelemetryFaultAsync();
             await CheckVirtualCableAsync();
