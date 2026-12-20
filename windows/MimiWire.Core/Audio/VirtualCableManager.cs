@@ -2,25 +2,32 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace MimiWire.Core.Audio;
 
+internal sealed class VirtualCableVerificationException : Exception { }
 internal enum VirtualCableProgress { Downloading, WaitingForInstaller, RestoringDefaults }
 internal sealed record PendingVirtualCableChange(
     bool Install,
     IReadOnlyList<DefaultAudioEndpoint> Defaults,
     bool RequiresReboot = false,
     string? InstallerBootSessionId = null,
-    bool AutoSelectCableMic = true);
+    bool AutoSelectCableMic = true,
+    bool RestoreDefaultsOnly = false);
 internal readonly record struct VirtualCableResult(int ExitCode, bool Cancelled, int UnrestoredDefaults,
     PendingVirtualCableChange? PendingChange);
 
 internal sealed class VirtualCableManager(
     IDefaultAudioDeviceRestorer defaults,
     string? pendingPath = null,
-    Func<string?>? bootSessionId = null)
+    Func<string?>? bootSessionId = null,
+    Func<string, Task<string>>? downloadSetup = null,
+    Func<string, bool>? verifySetup = null,
+    Func<ProcessStartInfo, Task<int>>? launchInstaller = null)
 {
     private const int SystemBootEnvironmentInformation = 90;
     internal const string Homepage = "https://vb-audio.com/Cable/";
@@ -52,27 +59,125 @@ internal sealed class VirtualCableManager(
         var temp = Directory.CreateTempSubdirectory("MimiWire-VBCable-");
         try
         {
-            string setup = await DownloadSetupAsync(temp.FullName).ConfigureAwait(false);
-            return await RunInstallerAndRestoreAsync(install, async () =>
+            string setup = await (downloadSetup ?? DownloadSetupAsync)(temp.FullName).ConfigureAwait(false);
+            // Deny changes to the executable between verification and elevation.
+            using var guard = File.OpenRead(setup);
+            if (!(verifySetup ?? VerifySetup)(setup)) throw new VirtualCableVerificationException();
+
+            var info = new ProcessStartInfo(setup, install ? "-i -h" : "-u -h")
             {
-                using var installer = Process.Start(new ProcessStartInfo(setup, install ? "-i -h" : "-u -h")
-                {
-                    UseShellExecute = true,
-                    Verb = "runas",
-                    WorkingDirectory = Path.GetDirectoryName(setup)!
-                }) ?? throw new InvalidOperationException("VB-Cable setup did not start.");
-                await installer.WaitForExitAsync().ConfigureAwait(false);
-                return installer.ExitCode;
-            }, report, autoSelectCableMic).ConfigureAwait(false);
+                UseShellExecute = true,
+                Verb = "runas",
+                WorkingDirectory = Path.GetDirectoryName(setup)!
+            };
+            return await RunInstallerAndRestoreAsync(install, () => (launchInstaller ?? LaunchInstallerAsync)(info),
+                report, autoSelectCableMic).ConfigureAwait(false);
         }
-        finally { temp.Delete(recursive: true); }
+        finally { TryCleanup(() => temp.Delete(recursive: true)); }
     }
+
+    private static async Task<int> LaunchInstallerAsync(ProcessStartInfo info)
+    {
+        using var installer = Process.Start(info) ?? throw new InvalidOperationException("VB-Cable setup did not start.");
+        await installer.WaitForExitAsync().ConfigureAwait(false);
+        return installer.ExitCode;
+    }
+
+    internal static bool IsVbAudioPublisher(X500DistinguishedName subject)
+    {
+        foreach (var attribute in subject.EnumerateRelativeDistinguishedNames())
+        {
+            if (attribute.HasMultipleElements || attribute.GetSingleElementType().Value != "2.5.4.3") continue;
+            string? cn = attribute.GetSingleElementValue();
+            // VB-Audio signs driver packages under its registered business name.
+            return string.Equals(cn, "BUREL VINCENT Entrepreneur individuel", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cn, "VB-Audio Software", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cn, "VB-Audio", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    private static unsafe bool VerifySetup(string path)
+    {
+        Guid action = new("00AAC56B-CD44-11D0-8CC2-00C04FC295EE"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+        fixed (char* name = path)
+        {
+            var file = new WinTrustFileInfo { Size = (uint)sizeof(WinTrustFileInfo), Path = name };
+            var data = new WinTrustData
+            {
+                Size = (uint)sizeof(WinTrustData),
+                UiChoice = 2, // WTD_UI_NONE
+                UnionChoice = 1, // WTD_CHOICE_FILE
+                File = &file,
+                StateAction = 1, // WTD_STATEACTION_VERIFY
+                ProviderFlags = 0x80 // WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+            };
+            try
+            {
+                if (WinVerifyTrust(-1, &action, &data) != 0 || data.State == 0) return false;
+                // Read the exact leaf authenticated by WinTrust, including for multi-signed files.
+                nint provider = WTHelperProvDataFromStateData(data.State);
+                if (provider == 0) return false;
+                nint signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
+                if (signer == 0) return false;
+                var leaf = WTHelperGetProvCertFromChain(signer, 0);
+                if (leaf == null || leaf->Certificate == 0) return false;
+                using var certificate = new X509Certificate2(leaf->Certificate);
+                return IsVbAudioPublisher(certificate.SubjectName);
+            }
+            catch (CryptographicException) { return false; }
+            finally
+            {
+                data.StateAction = 2; // WTD_STATEACTION_CLOSE
+                WinVerifyTrust(-1, &action, &data);
+            }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct WinTrustFileInfo
+    {
+        public uint Size;
+        public char* Path;
+        public nint File, KnownSubject;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct WinTrustData
+    {
+        public uint Size;
+        public nint PolicyCallbackData, SipClientData;
+        public uint UiChoice, RevocationChecks, UnionChoice;
+        public WinTrustFileInfo* File;
+        public uint StateAction;
+        public nint State, UrlReference;
+        public uint ProviderFlags, UiContext;
+        public nint SignatureSettings;
+    }
+
+    // Only the initial fields of the provider-owned CRYPT_PROVIDER_CERT are read.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProviderCert
+    {
+        public uint Size;
+        public nint Certificate;
+    }
+
+    [DllImport("wintrust.dll")]
+    private static extern unsafe int WinVerifyTrust(nint window, Guid* action, WinTrustData* data);
+    [DllImport("wintrust.dll")]
+    private static extern nint WTHelperProvDataFromStateData(nint state);
+    [DllImport("wintrust.dll")]
+    private static extern nint WTHelperGetProvSignerFromChain(nint provider, uint index, int counterSigner, uint counterIndex);
+    [DllImport("wintrust.dll")]
+    private static extern unsafe ProviderCert* WTHelperGetProvCertFromChain(nint signer, uint index);
 
     internal async Task<VirtualCableResult> RunInstallerAndRestoreAsync(bool install, Func<Task<int>> runInstaller,
         Action<VirtualCableProgress> report, bool autoSelectCableMic = true)
     {
+        // Until success is confirmed, even an undeletable journal may only restore defaults.
         var pending = new PendingVirtualCableChange(install, defaults.CaptureDefaults(),
-            AutoSelectCableMic: install && autoSelectCableMic);
+            AutoSelectCableMic: false, RestoreDefaultsOnly: true);
         SavePendingChange(pending);
         bool cancelled = false;
         int exitCode = -1, unrestored = 0;
@@ -80,26 +185,30 @@ internal sealed class VirtualCableManager(
         {
             report(VirtualCableProgress.WaitingForInstaller);
             exitCode = await runInstaller().ConfigureAwait(false);
-            if (exitCode is 1641 or 3010)
+            if (InstallerSucceeded(exitCode))
             {
-                pending = pending with { RequiresReboot = true, InstallerBootSessionId = _bootSessionId() };
+                bool reboot = exitCode is 1641 or 3010;
+                pending = pending with
+                {
+                    RestoreDefaultsOnly = false,
+                    AutoSelectCableMic = install && autoSelectCableMic,
+                    RequiresReboot = reboot,
+                    InstallerBootSessionId = reboot ? _bootSessionId() : null
+                };
                 SavePendingChange(pending);
             }
         }
         catch (Win32Exception error) when (error.NativeErrorCode == 1223) { cancelled = true; }
         finally
         {
-            try
+            if (!cancelled)
             {
-                if (!cancelled)
-                {
-                    report(VirtualCableProgress.RestoringDefaults);
-                    unrestored = RestoreDefaults(pending);
-                }
+                report(VirtualCableProgress.RestoringDefaults);
+                unrestored = RestoreDefaults(pending);
             }
-            finally { if (!InstallerSucceeded(exitCode)) File.Delete(_pendingPath); }
+            if (pending.RestoreDefaultsOnly && unrestored == 0) DeletePendingChange();
         }
-        return new(exitCode, cancelled, unrestored, InstallerSucceeded(exitCode) ? pending : null);
+        return new(exitCode, cancelled, unrestored, pending.RestoreDefaultsOnly && unrestored == 0 ? null : pending);
     }
 
     internal PendingVirtualCableChange? LoadPendingChange()
@@ -124,8 +233,9 @@ internal sealed class VirtualCableManager(
     internal async Task<int?> TryCompletePendingChangeAsync(PendingVirtualCableChange pending,
         bool renderPresent, bool capturePresent, Func<Task> reconcileMicSelection)
     {
-        if (renderPresent != pending.Install || capturePresent != pending.Install) return null;
-        if (pending.RequiresReboot)
+        if (!pending.RestoreDefaultsOnly && (renderPresent != pending.Install || capturePresent != pending.Install))
+            return null;
+        if (!pending.RestoreDefaultsOnly && pending.RequiresReboot)
         {
             string? currentBootId = _bootSessionId();
             if (string.IsNullOrEmpty(pending.InstallerBootSessionId))
@@ -143,8 +253,8 @@ internal sealed class VirtualCableManager(
         }
 
         int unrestored = await Task.Run(() => RestoreDefaults(pending));
-        await reconcileMicSelection();
-        if (unrestored == 0) File.Delete(_pendingPath);
+        if (!pending.RestoreDefaultsOnly) await reconcileMicSelection();
+        if (unrestored == 0) DeletePendingChange();
         return unrestored;
     }
 
@@ -169,7 +279,16 @@ internal sealed class VirtualCableManager(
             }
             File.Move(temp, _pendingPath, overwrite: true);
         }
-        finally { File.Delete(temp); }
+        finally { TryCleanup(() => File.Delete(temp)); }
+    }
+
+    private void DeletePendingChange() => TryCleanup(() => File.Delete(_pendingPath));
+
+    private static void TryCleanup(Action cleanup)
+    {
+        try { cleanup(); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static async Task<string> DownloadSetupAsync(string root)

@@ -54,7 +54,7 @@ public sealed partial class MainWindow
 
     private async Task ConfirmVirtualCableChangeAsync()
     {
-        if (closing || app.VirtualCableBusy || app.VirtualCablePendingRestart || vbCableInstalled is not bool installed) return;
+        if (closing || app.VirtualCableBusy || app.VirtualCableRecoveryPending || vbCableInstalled is not bool installed) return;
         string verb = installed ? "卸载" : "安装";
         var instructions = Label($"将从 VB-Audio 官网下载安装程序并请求管理员权限。{verb}后会自动恢复当前默认扬声器、耳机和麦克风。");
         instructions.TextWrapping = TextWrapping.Wrap;
@@ -108,7 +108,7 @@ public sealed partial class MainWindow
             _ => refreshingVirtualCable ? "正在检测…" : "暂无法检测"
         };
         virtualCableAction.Content = vbCableInstalled == true || app.VirtualCableInstallPending ? "卸载" : "一键安装";
-        virtualCableAction.IsEnabled = vbCableInstalled is not null && !app.VirtualCableBusy && !app.VirtualCablePendingRestart;
+        virtualCableAction.IsEnabled = vbCableInstalled is not null && !app.VirtualCableBusy && !app.VirtualCableRecoveryPending;
         virtualCableNotice!.Text = app.GetVirtualCableNotice() ?? "";
         virtualCableNotice.Visibility = Show(virtualCableNotice.Text.Length > 0);
         virtualCableHomepage!.Visibility = Show(app.OfferVirtualCableHomepage);

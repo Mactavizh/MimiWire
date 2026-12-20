@@ -13,8 +13,9 @@ public partial class App
     private Task pendingManualMicPersist = Task.CompletedTask;
     private string? cableRecoveryNotice;
     internal bool VirtualCableBusy => virtualCableOperation is { IsCompleted: false };
-    internal bool VirtualCablePendingRestart => pendingVirtualCableChange is not null;
-    internal bool VirtualCableInstallPending => pendingVirtualCableChange?.Install == true;
+    internal bool VirtualCableRecoveryPending => pendingVirtualCableChange is not null;
+    internal bool VirtualCablePendingRestart => pendingVirtualCableChange is { RestoreDefaultsOnly: false };
+    internal bool VirtualCableInstallPending => VirtualCablePendingRestart && pendingVirtualCableChange?.Install == true;
     internal string? VirtualCableNotice { get; private set; }
     internal bool OfferVirtualCableHomepage { get; private set; }
 
@@ -40,7 +41,7 @@ public partial class App
 
     internal void StartVirtualCableChange(bool install)
     {
-        if (exiting || VirtualCableBusy || VirtualCablePendingRestart) return;
+        if (exiting || VirtualCableBusy || VirtualCableRecoveryPending) return;
         var dispatcher = DispatcherQueue.GetForCurrentThread();
         OfferVirtualCableHomepage = false;
         cableRecoveryNotice = null;
@@ -69,8 +70,9 @@ public partial class App
                     cableRecoveryNotice = "部分原默认音频设备未能恢复，请检查 Windows 声音设置。";
                 if (result.Cancelled)
                     VirtualCableNotice = "已取消管理员授权";
-                else if (result.PendingChange is null)
+                else if (result.PendingChange is null or { RestoreDefaultsOnly: true })
                 {
+                    pendingVirtualCableChange = result.PendingChange;
                     VirtualCableNotice = $"驱动程序返回错误（{result.ExitCode}）。";
                     OfferVirtualCableHomepage = true;
                 }
@@ -86,6 +88,11 @@ public partial class App
                     VirtualCableNotice = null;
                     await ObserveVirtualCablesAsync();
                 }
+            }
+            catch (VirtualCableVerificationException)
+            {
+                VirtualCableNotice = "无法验证安装程序的数字签名或确认发布者为 VB-Audio。已停止运行，请前往官网手动下载。";
+                OfferVirtualCableHomepage = true;
             }
             catch (Exception)
             {
@@ -135,10 +142,11 @@ public partial class App
         try
         {
             if (exiting || pendingVirtualCableChange is not { } pending) return;
-            var endpoints = await WasapiRenderer.EnumerateEndpointsAsync();
+            var endpoints = pending.RestoreDefaultsOnly ? [] : await WasapiRenderer.EnumerateEndpointsAsync();
             var cable = FindVbCable(endpoints);
-            if (pending.Install != (cable is not null)) return;
-            bool capturePresent = await Task.Run(DefaultAudioDeviceRestorer.HasActiveVbCableCapture);
+            if (!pending.RestoreDefaultsOnly && pending.Install != (cable is not null)) return;
+            bool capturePresent = !pending.RestoreDefaultsOnly &&
+                await Task.Run(DefaultAudioDeviceRestorer.HasActiveVbCableCapture);
             int? unrestored = await virtualCableManager.TryCompletePendingChangeAsync(pending,
                 cable is not null, capturePresent, async () =>
                 {
@@ -167,7 +175,7 @@ public partial class App
         }
         catch (Exception)
         {
-            VirtualCableNotice = "暂时无法完成虚拟声卡恢复，请检查 Windows 声音设置和首页设备选择。";
+            cableRecoveryNotice = "暂时无法完成虚拟声卡恢复，请检查 Windows 声音设置和首页设备选择。";
             mainWindow?.UpdateVirtualCableRow();
         }
         finally { virtualCableRecovery.Release(); }
