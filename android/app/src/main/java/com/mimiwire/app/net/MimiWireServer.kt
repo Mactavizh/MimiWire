@@ -247,6 +247,14 @@ private class PeerHandshakeSlot(private val guard: Any) {
     }
 }
 
+internal open class ListenerSockets {
+    open fun tcp(): ServerSocket = ServerSocket().apply { reuseAddress = true }
+    open fun bindTcp(socket: ServerSocket) = socket.bind(InetSocketAddress(TCP_PORT), 8)
+    open fun discovery() = DatagramSocket(DISCOVERY_PORT)
+    open fun media() = DatagramSocket(UDP_PORT)
+    open fun peer(socket: Socket): PeerConnection = TcpPeerConnection(socket)
+}
+
 internal class MimiWireServer(
     private val identity: FileIdentityStore,
     private val qr: QrPairing,
@@ -268,6 +276,8 @@ internal class MimiWireServer(
     private val shouldIsolatePlayback: () -> Boolean = { false },
     private val elapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val discoveryModel: String = "MimiWire Android",
+    private val sockets: ListenerSockets = ListenerSockets(),
+    private val retryDelayMs: (Int) -> Long = { longArrayOf(50, 100, 250, 500, 1_000)[it.coerceAtMost(4)] },
 ) : Closeable {
     private val guard = Any()
     private val closed = AtomicBoolean()
@@ -418,16 +428,16 @@ internal class MimiWireServer(
         else -> null
     }
 
-    fun start(context: Context) {
+    fun start(context: Context? = null) {
         check(!closed.get())
         try {
             identity.identity
-            val tcp = ServerSocket().apply { reuseAddress = true }
+            val tcp = sockets.tcp()
             acceptor = tcp
-            tcp.bind(InetSocketAddress(TCP_PORT), 8)
-            val probes = bindDatagram(DISCOVERY_PORT)
+            sockets.bindTcp(tcp)
+            val probes = sockets.discovery()
             discovery = probes
-            val audio = bindDatagram(UDP_PORT)
+            val audio = sockets.media()
             media = audio
             runCatching { audio.trafficClass = 0xB8 }
             audio.sendBufferSize = 32_768
@@ -436,20 +446,9 @@ internal class MimiWireServer(
             listen("mw-discovery") { discover(probes) }
             listen("mw-udp") { receiveUdp(audio) }
             linkTimer = listen("mw-link-timer") { monitorLink() }
-            enableBluetoothListener(context)
+            if (context != null) enableBluetoothListener(context)
         } catch (error: Exception) {
             close()
-            throw error
-        }
-    }
-
-    private fun bindDatagram(port: Int): DatagramSocket {
-        val socket = DatagramSocket(null)
-        try {
-            socket.bind(InetSocketAddress(port))
-            return socket
-        } catch (error: Exception) {
-            socket.close()
             throw error
         }
     }
@@ -529,7 +528,7 @@ internal class MimiWireServer(
                 runCatching { socket.close() }
                 continue
             }
-            acceptPeer(TcpPeerConnection(socket), audio)
+            acceptPeer(sockets.peer(socket), audio)
         }
     }
 
