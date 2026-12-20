@@ -26,7 +26,7 @@ internal fun softClip(sample: Float): Float {
 
 internal class PlaybackEngine(
     initial: StreamFormat,
-    bluetooth: Boolean = false,
+    initialBuffer: ReceiverBuffer,
     private val streamId: Int = 2,
     initialMuted: Boolean = false,
     initialGain: Float = 1f,
@@ -38,8 +38,8 @@ internal class PlaybackEngine(
     private val active = AtomicBoolean(true)
     private val closed = AtomicBoolean()
     private val packets = ArrayBlockingQueue<Packet>(64)
-    private val receiver = if (bluetooth) CoreReceiver(targetBufMs = 140, minBufMs = 100, maxBufMs = 240)
-        else CoreReceiver()
+    private val receiver = CoreReceiver(initialBuffer)
+    private val buffers = ReceiverBufferUpdates(initialBuffer) { check(receiver.updateConfig(it) == 0) }
     private val trackLock = Any()
     private val swapMonitor = Object()
     private var track = try {
@@ -76,6 +76,11 @@ internal class PlaybackEngine(
         render.start()
     }
 
+    fun requestBuffer(buffer: ReceiverBuffer) {
+        buffers.request(buffer)
+        LockSupport.unpark(dsp)
+    }
+
     fun bind(format: StreamFormat) {
         val previous = binding
         val generation = if (previous.format.epoch == format.epoch) previous.generation else previous.generation + 1
@@ -92,6 +97,7 @@ internal class PlaybackEngine(
     private fun process() = worker {
         var nextStatsUs = 0L
         while (active.get()) {
+            buffers.applyPending()
             updateDspBinding()
             for (i in 0 until 64) {
                 val packet = packets.poll() ?: break

@@ -46,6 +46,8 @@ public sealed partial class MimiWireClientSession
     private sealed class IncomingAudio
     {
         internal AudioStreamConfig? Config;
+        // Owned by this connection. Waiting for authorization must not discard a preselection.
+        internal AudioStreamConfig? PresetOnOpen;
         internal AudioStreamConfig? PendingPresetProposal;
         internal bool Receiving;
         internal bool Requested;
@@ -69,7 +71,7 @@ public sealed partial class MimiWireClientSession
     public Task<AudioSettingsApplyResult> ApplyAudioSettingsWithResultAsync(AudioSettings settings,
         CancellationToken ct = default) => ApplySettingsCoreAsync(settings, reapplyProfile: false, ct);
 
-    private Task<AudioSettingsApplyResult> ApplySettingsCoreAsync(AudioSettings settings, bool reapplyProfile,
+    internal Task<AudioSettingsApplyResult> ApplySettingsCoreAsync(AudioSettings settings, bool reapplyProfile,
         CancellationToken ct) => Task.Run(async () =>
     {
         bool saved = false;

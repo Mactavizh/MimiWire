@@ -147,16 +147,17 @@ internal data class ReceiverStats(
 )
 
 /** DSP owns push/process/reset/config/stats. Join DSP and render before closing this handle. */
-internal class CoreReceiver(targetBufMs: Int = 40, minBufMs: Int = 20, maxBufMs: Int = 120) : AutoCloseable {
+internal class CoreReceiver(buffer: ReceiverBuffer) : AutoCloseable {
     private val handle = AtomicLong(
-        NativeCore.receiverCreate(targetBufMs, minBufMs, maxBufMs, 1, 0f, 1)
+        NativeCore.receiverCreate(buffer.targetBufMs, buffer.minBufMs, buffer.maxBufMs,
+            if (buffer.adaptive) 1 else 0, 0f, 1)
             .also { check(it != 0L) { "Could not create MimiWire receiver" } },
     )
     private val statsBuffer = DoubleArray(14)
 
-    fun updateConfig(target: Int, min: Int, max: Int, adaptive: Boolean, gainDb: Float, limiter: Boolean) =
-        NativeCore.receiverUpdateConfig(handle.get(), target, min, max,
-            if (adaptive) 1 else 0, gainDb, if (limiter) 1 else 0)
+    fun updateConfig(buffer: ReceiverBuffer) =
+        NativeCore.receiverUpdateConfig(handle.get(), buffer.targetBufMs, buffer.minBufMs, buffer.maxBufMs,
+            if (buffer.adaptive) 1 else 0, 0f, 1)
 
     fun reset() {
         val ptr = handle.get()

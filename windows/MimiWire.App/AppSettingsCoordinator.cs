@@ -62,6 +62,7 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly Func<AudioSettings, Task<AudioSettingsApplyResult>> _apply;
+    private readonly Func<AudioSettings, Task<AudioSettingsApplyResult>> _applyPreset;
     private readonly Func<(RemoteConfigConfirmation S1, RemoteConfigConfirmation S3)> _confirmations;
     private readonly TimeProvider _clock;
     private readonly ITimer _timer;
@@ -69,7 +70,7 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
     private AppSettingsState _desired;
     private AudioSettings _saved;
     private Task<AppSettingsCommitResult>? _latest;
-    private bool _writing, _due, _disposed;
+    private bool _writing, _due, _disposed, _presetSelected;
     private long _lastDebouncedEdit;
     private static readonly TimeSpan DebounceDelay = TimeSpan.FromMilliseconds(250);
 
@@ -78,15 +79,17 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
         {
             var snapshot = session.GetSnapshot();
             return (snapshot.S1ConfigConfirmation, snapshot.S3ConfigConfirmation);
-        })
+        }, applyPreset: settings => session.ApplySettingsCoreAsync(settings, reapplyProfile: true, default))
     { }
 
     internal AppSettingsCoordinator(AudioSettings initial, Func<AudioSettings, Task<AudioSettingsApplyResult>> apply,
-        Func<(RemoteConfigConfirmation S1, RemoteConfigConfirmation S3)> confirmations, TimeProvider? timeProvider = null)
+        Func<(RemoteConfigConfirmation S1, RemoteConfigConfirmation S3)> confirmations, TimeProvider? timeProvider = null,
+        Func<AudioSettings, Task<AudioSettingsApplyResult>>? applyPreset = null)
     {
         _desired = new(0, initial);
         _saved = initial;
         _apply = apply;
+        _applyPreset = applyPreset ?? apply;
         _confirmations = confirmations;
         _clock = timeProvider ?? TimeProvider.System;
         _timer = _clock.CreateTimer(_ => OnDebounceElapsed(),
@@ -119,6 +122,7 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
                     false, false, default, default, ex));
             }
             _desired = new(_desired.Revision + 1, next);
+            _presetSelected |= patch.ActivePreset is not null;
             var completion = new TaskCompletionSource<AppSettingsCommitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pending.Add(completion);
             var task = _latest = completion.Task;
@@ -169,16 +173,19 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
             _due = false;
             _writing = true;
             var state = _desired;
+            bool presetSelected = _presetSelected;
+            _presetSelected = false;
             var batch = _pending.ToArray();
             _pending.Clear();
-            _ = Task.Run(() => CommitAsync(state, batch));
+            _ = Task.Run(() => CommitAsync(state, batch, presetSelected));
         }
     }
 
-    private async Task CommitAsync(AppSettingsState state, TaskCompletionSource<AppSettingsCommitResult>[] batch)
+    private async Task CommitAsync(AppSettingsState state, TaskCompletionSource<AppSettingsCommitResult>[] batch,
+        bool presetSelected)
     {
         AudioSettingsApplyResult applied;
-        try { applied = await _apply(state.Settings).ConfigureAwait(false); }
+        try { applied = await (presetSelected ? _applyPreset : _apply)(state.Settings).ConfigureAwait(false); }
         catch (Exception ex) { applied = new(false, false, ex); }
         (RemoteConfigConfirmation S1, RemoteConfigConfirmation S3) confirmations;
         try { confirmations = _confirmations(); }

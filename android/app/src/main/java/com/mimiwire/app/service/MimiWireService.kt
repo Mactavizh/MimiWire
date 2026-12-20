@@ -1340,7 +1340,7 @@ class MimiWireService : Service() {
     private fun publishSourceMute() = state.update(muteCoordinator::dashboard)
 
     internal fun applySelectedPreset() {
-        server?.applySelectedPreset()
+        state.value.link.sessionGeneration?.let { server?.applySelectedPreset(it) }
         updatePlayback()
     }
 

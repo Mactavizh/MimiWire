@@ -277,23 +277,29 @@ public sealed partial class MainWindow
         var selectedDelay = preset.Latency == 0 ? settings.Custom.TargetBufMs : preset.Latency;
         double? estimate = ReceiveBuffer(s) is { } buffer && s.RttMs is double rtt ? buffer.Actual + rtt : null;
         presetKpi[0].Text = $"≈ {estimate ?? (fallback ? 170 : selectedDelay):0} ms";
-        presetKpi[1].Text = $"{resolved.BitrateKbps} kbps";
+        AudioStreamConfig?[] configs = [s.PhoneMediaConfig, s.PhoneMicConfig, s.PcAudioConfig, s.PcMicConfig];
+        var rates = configs.OfType<AudioStreamConfig>().Select(c => c.BitrateKbps).Distinct().ToArray();
+        presetKpi[1].Text = rates.Length > 1 ? "多种码率" : $"{rates.FirstOrDefault(resolved.BitrateKbps)} kbps";
         int resilience = bt ? 5 : Math.Min(5, 1 + resolved.RedDepth + (selectedDelay / 30));
         for (int i = 0; i < resilienceSegments.Length; i++)
             resilienceSegments[i].Background = i < resilience ? accent : highContrast ? Brush("ControlStrokeColorDefaultBrush") : neutralTint;
         AutomationProperties.SetName(resilienceMeter, $"抗丢包 {resilience} / 5");
-        AudioStreamConfig?[] configs = [s.PhoneMediaConfig, s.PhoneMicConfig, s.PcAudioConfig, s.PcMicConfig];
         RemoteConfigConfirmation[] confirm = [s.S1ConfigConfirmation, s.S3ConfigConfirmation, default, default];
-        var notices = configs.Select((cfg, i) => confirm[i] switch
+        var notices = new List<string>();
+        if (fallback) notices.Add("蓝牙连接使用「蓝牙抗卡顿」");
+        for (int i = 0; i < configs.Length; i++)
         {
-            RemoteConfigConfirmation.Pending => $"{StreamNames[i]}等待手机确认",
-            RemoteConfigConfirmation.Rejected => $"{StreamNames[i]}的更改未获手机接受",
-            _ when cfg is not null && (resolved with { ConfigEpoch = cfg.ConfigEpoch }) != cfg =>
-                $"{StreamNames[i]}使用不同参数",
-            _ => null
-        }).Where(text => text is not null).ToList();
-        if (fallback) notices.Insert(0, "蓝牙连接使用「蓝牙抗卡顿」");
-        string notice = string.Join(" · ", notices);
+            if (configs[i] is not { } cfg) continue;
+            string status = confirm[i] switch
+            {
+                RemoteConfigConfirmation.Pending => "（等待手机确认）",
+                RemoteConfigConfirmation.Rejected => "（手机未接受更改）",
+                _ => ""
+            };
+            string codec = cfg.Codec == "pcm16" ? "PCM16" : cfg.Mode == "lowdelay" ? "Opus 低延迟" : "Opus";
+            notices.Add($"{StreamNames[i]} · {codec} · {cfg.FrameMs} ms · {cfg.BitrateKbps} kbps · RED {cfg.RedDepth}{status}");
+        }
+        string notice = string.Join(Environment.NewLine, notices);
         if (presetNotice.Text != notice)
         {
             presetNotice.Text = notice;

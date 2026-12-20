@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import com.mimiwire.app.audio.PlaybackEngine
+import com.mimiwire.app.audio.ReceiverBuffer
 import com.mimiwire.app.audio.RootSubmixAudioSource
 import com.mimiwire.app.audio.DEFAULT_BITRATE_KBPS
 import com.mimiwire.app.audio.StreamAudioConfig
@@ -127,6 +128,29 @@ internal data class StreamConfigState(
     val proposalState: ConfigProposalState = ConfigProposalState.IDLE,
     val requestedConfig: StreamAudioConfig? = null,
 )
+
+/** One instance per connection, accessed under the server guard. Only a user action arms an open. */
+internal class PlaybackPresets(
+    private val framing: LinkFraming,
+    private val bluetooth: Boolean,
+    private val selected: () -> AudioPresetId?,
+) {
+    private val onOpen = mutableMapOf<Int, StreamAudioConfig>()
+
+    fun buffer() = (selected() ?: AudioPresetId.BALANCED).buffer.forTransport(bluetooth)
+
+    fun select(active: (Int) -> Boolean, apply: (Int, StreamAudioConfig, ReceiverBuffer) -> Unit) {
+        val preset = selected() ?: return
+        val config = preset.config(framing, bluetooth)
+        val buffer = preset.buffer.forTransport(bluetooth)
+        for (id in playbackStreams) {
+            if (active(id)) apply(id, config, buffer)
+            else onOpen[id] = config
+        }
+    }
+
+    fun opened(id: Int, declared: StreamAudioConfig) = onOpen.remove(id)?.takeUnless { it == declared }
+}
 
 internal data class LinkStats(
     val sessionId: String,
@@ -782,7 +806,9 @@ internal class MimiWireServer(
         session?.propose(streamId, config, local = true)
     }
 
-    fun applySelectedPreset() = synchronized(guard) { session?.applyPresetToActiveStreams() }
+    fun applySelectedPreset(generation: Long) = synchronized(guard) {
+        session?.takeIf { it.captureSession()?.generation == generation }?.applySelectedPreset()
+    }
 
     fun streamConfigs(): Map<Int, StreamConfigState> = synchronized(guard) {
         session?.streamConfigs() ?: emptyMap()
@@ -967,6 +993,7 @@ internal class MimiWireServer(
         @Volatile private var peer: String? = null
         @Volatile private var endpoint: InetSocketAddress? = null
         private val framing = if (mode == TransportMode.LAN_SPLIT_UDP) LinkFraming.UDP else LinkFraming.STREAM
+        private val playbackPresets = PlaybackPresets(framing, isBluetooth, selectedPreset)
         private val advertised = arrayOfNulls<ShareStatus>(4)
         private val defaultConfig = if (isBluetooth) StreamAudioConfig.BLUETOOTH_DEFAULT else StreamAudioConfig.forLink(framing)
         private val lastFormats = Array(5) { StreamFormat(defaultConfig, 0) }
@@ -1121,7 +1148,7 @@ internal class MimiWireServer(
             }
             if (generation != null && streamTarget(streamId) == null) {
                 val previousFormat = lastFormats[streamId]
-                val config = selectedPreset()?.config(framing, isBluetooth) ?: previousFormat.config
+                val config = selectedPreset()?.config(framing, isBluetooth) ?: defaultConfig
                 val epoch = if (!started[streamId] || config.codec == previousFormat.config.codec) previousFormat.epoch
                     else (previousFormat.epoch + 1) and 255
                 val format = StreamFormat(config, epoch)
@@ -1349,9 +1376,14 @@ internal class MimiWireServer(
             StreamConfigState(currentConfig(id), status, nextProposal[id] ?: proposed[id] ?: rejected[id])
         }
 
-        fun applyPresetToActiveStreams() {
+        fun applySelectedPreset() {
             val config = selectedPreset()?.config(framing, isBluetooth) ?: return
-            for (id in 1..4) propose(id, config, local = true)
+            propose(1, config, local = true)
+            propose(3, config, local = true)
+            playbackPresets.select({ playbackEngine(it) != null }) { id, desired, buffer ->
+                playbackEngine(id)?.requestBuffer(buffer)
+                propose(id, desired, local = true)
+            }
         }
 
         private fun finishProposal(streamId: Int, config: StreamAudioConfig, accepted: Boolean) {
@@ -1387,14 +1419,14 @@ internal class MimiWireServer(
             val previous = detachPlayback(streamId)
             var engine: PlaybackEngine? = null
             try {
-                engine = PlaybackEngine(format, bluetooth = isBluetooth, streamId = streamId,
+                engine = PlaybackEngine(format, initialBuffer = playbackPresets.buffer(), streamId = streamId,
                     initialMuted = isStreamMuted(streamId),
                     initialGain = streamGain(streamId),
                     initialIsolateFromMusic = playbackIsolationRequested || shouldIsolatePlayback())
                 engine.start()
                 setPlaybackEngine(streamId, engine)
                 setPlaybackState(streamId, "active")
-                selectedPreset()?.let { propose(streamId, it.config(framing, isBluetooth), local = true) }
+                playbackPresets.opened(streamId, format.config)?.let { propose(streamId, it, local = true) }
                 updateLanStreaming()
                 onPlaybackChanged()
             } catch (error: Exception) {

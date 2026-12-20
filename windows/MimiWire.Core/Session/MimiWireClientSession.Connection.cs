@@ -605,8 +605,9 @@ public sealed partial class MimiWireClientSession
         });
         incoming.PendingPresetProposal = null;
         incoming.SentPresetProposal = null;
-        var desired = AudioPresets.ResolveForTransport(_audioSettings, connection.Kind);
-        if ((desired with { ConfigEpoch = config.ConfigEpoch }) != config)
+        var desired = incoming.PresetOnOpen;
+        incoming.PresetOnOpen = null;
+        if (desired is not null && (desired with { ConfigEpoch = config.ConfigEpoch }) != config)
             QueuePresetProposal(connection, mic, desired);
     }
 
@@ -688,7 +689,10 @@ public sealed partial class MimiWireClientSession
     {
         var incoming = mic ? connection.Mic : connection.Media;
         if (!incoming.Receiving)
+        {
+            incoming.PresetOnOpen = desired;
             return;
+        }
         incoming.PendingPresetProposal = incoming.SentPresetProposal == desired ? null : desired;
         PublishConfirmation(mic, RemoteConfigConfirmation.Pending);
         TrySendPresetProposal(connection, mic, incoming);

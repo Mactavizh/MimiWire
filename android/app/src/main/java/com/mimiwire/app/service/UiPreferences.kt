@@ -1,6 +1,7 @@
 package com.mimiwire.app.service
 
 import android.content.SharedPreferences
+import com.mimiwire.app.audio.ReceiverBuffer
 import com.mimiwire.app.audio.StreamAudioConfig
 import com.mimiwire.app.crypto.LinkFraming
 
@@ -102,8 +103,12 @@ internal class UiPreferenceStore(
     }
 }
 
-internal enum class AudioPresetId {
-    LOW_LATENCY, BALANCED, HIGH_FIDELITY, PCM, BLUETOOTH;
+internal enum class AudioPresetId(val buffer: ReceiverBuffer) {
+    LOW_LATENCY(ReceiverBuffer(20, 20, 60)),
+    BALANCED(ReceiverBuffer(40, 20, 120)),
+    HIGH_FIDELITY(ReceiverBuffer(60, 20, 160)),
+    PCM(ReceiverBuffer(30, 20, 80)),
+    BLUETOOTH(ReceiverBuffer(140, 100, 240));
 
     fun config(framing: LinkFraming, bluetooth: Boolean): StreamAudioConfig {
         val red = if (framing == LinkFraming.UDP) 1 else 0
