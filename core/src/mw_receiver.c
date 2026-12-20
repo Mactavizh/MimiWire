@@ -12,6 +12,7 @@
 enum {
     JITTER_SLOTS = 1024,
     FIFO_FRAMES = 1 << 18, /* 262,144 frames (~5.46s @ 48 kHz, ~2 MB per receiver). */
+    DESYNC_MS = 60,
     FADE_FRAMES = 240,
     RATE_SCALE = 60000,
     RESAMPLED_CAP = MW_BLOCK + 8
@@ -35,6 +36,12 @@ typedef struct {
     _Atomic double ratio;
     _Atomic uint64_t packets, late, lost, red, plc, underruns, overruns;
 } receiver_metrics;
+
+typedef struct {
+    uint64_t first_us, last_us;
+    uint32_t seq, first_ts, last_ts;
+    unsigned arrivals;
+} late_run;
 
 struct mw_receiver {
     mw_receiver_config_t cfg;
@@ -68,10 +75,12 @@ struct mw_receiver {
     unsigned output_offset, output_pending;
     uint64_t output_due_us;
     uint32_t next_seq, newest_seq;
+    late_run late;
+    uint64_t plc_samples;
     int64_t next_ts, newest_ts;
     uint16_t last_frames, target_ms;
     uint8_t stream_id, epoch, type;
-    bool have_stream, started, primed, eos;
+    bool have_stream, started, primed, eos, recovering;
     uint32_t rate_den;
     float gain;
     float jitter_us;
@@ -200,11 +209,13 @@ static void flush_pcm(mw_receiver_t *rx)
     PUBLISH(rx, peak_r, 0);
 }
 
-static void reset_stream(mw_receiver_t *rx, uint64_t now_us)
+static void reset_stream(mw_receiver_t *rx, uint64_t now_us, uint16_t target_ms)
 {
     for (unsigned i = 0; i < JITTER_SLOTS; ++i)
         rx->packets[i].size = 0;
-    rx->have_stream = rx->started = rx->eos = false;
+    rx->have_stream = rx->started = rx->eos = rx->recovering = false;
+    rx->late = (late_run){0};
+    rx->plc_samples = 0;
     rx->jitter_us = 0;
     rx->pressure_us = rx->last_pressure_us = now_us;
     rx->pressure_count = 0;
@@ -217,7 +228,7 @@ static void reset_stream(mw_receiver_t *rx, uint64_t now_us)
     speex_resampler_reset_mem(rx->resampler);
     speex_resampler_set_rate_frac(rx->resampler, RATE_SCALE, RATE_SCALE, MW_RATE, MW_RATE);
     rx->rate_den = RATE_SCALE;
-    set_target(rx, rx->cfg.target_buf_ms, now_us);
+    set_target(rx, target_ms, now_us);
     PUBLISH(rx, jitter_ms, 0);
     PUBLISH(rx, drift_ppm, 0);
     PUBLISH(rx, ratio, 1);
@@ -227,7 +238,7 @@ void mw_receiver_reset(mw_receiver_t *rx)
 {
     if (rx) {
         reset_metrics(rx);
-        reset_stream(rx, 0);
+        reset_stream(rx, 0, rx->cfg.target_buf_ms);
     }
 }
 
@@ -304,6 +315,33 @@ static void record_late_pressure(mw_receiver_t *rx, uint64_t now_us)
     set_target(rx, (uint16_t)target, now_us);
 }
 
+/* A batch can advance media time arbitrarily without advancing arrival time.
+   Require at least four distinct arrivals spanning three 20 ms packets on
+   both clocks, with uninterrupted concealment and no in-window catch-up. */
+static bool sustained_late(mw_receiver_t *rx, const mw_frame_header_t *h, uint64_t now_us)
+{
+    late_run *run = &rx->late;
+    if (run->arrivals && mw_seq_delta(h->seq, run->seq) <= 0)
+        return false;
+    /* A queue draining across several callbacks can span the whole observation
+       window. If media gains more than one block on wall time, let it catch up. */
+    int64_t samples = mw_seq_delta(h->ts_samples, run->first_ts);
+    uint64_t elapsed = now_us - run->first_us;
+    if (!run->arrivals || now_us < run->last_us || now_us - run->last_us > DESYNC_MS * 1000 ||
+        mw_seq_delta(h->ts_samples, run->last_ts) <= 0 ||
+        samples > MW_BLOCK + (int64_t)(elapsed / 1000) * 48) {
+        *run = (late_run){now_us, now_us, h->seq, h->ts_samples, h->ts_samples, 1};
+        return false;
+    }
+    if (now_us > run->last_us)
+        ++run->arrivals;
+    run->last_us = now_us;
+    run->seq = h->seq;
+    run->last_ts = h->ts_samples;
+    return run->arrivals >= 4 && elapsed >= DESYNC_MS * 1000 &&
+           samples >= DESYNC_MS * 48 && rx->plc_samples >= DESYNC_MS * 48;
+}
+
 static int opus_frames(mw_payload_view packet)
 {
     const unsigned char *frames[48];
@@ -334,30 +372,39 @@ int32_t mw_receiver_push_packet(mw_receiver_t *rx, const mw_frame_header_t *h,
         if (h->stream_id != rx->stream_id)
             return MW_INVALID_FRAME;
         seq_delta = mw_seq_delta(h->seq, rx->newest_seq);
-        if (h->cfg_epoch != rx->epoch || rx->eos) {
-            if (seq_delta <= 0) {
+        uint8_t epoch_delta = (uint8_t)(h->cfg_epoch - rx->epoch);
+        if (epoch_delta || rx->eos) {
+            /* Generations wrap at 256. A stopped stream needs a fresh generation
+               or an explicit encoder restart, never just a later sequence. */
+            if (seq_delta <= 0 || epoch_delta >= 128 || (!epoch_delta && !(h->flags & MW_FLAG_SYNC))) {
                 COUNT(rx, packets);
                 COUNT(rx, late);
                 return MW_OK;
             }
-            reset_stream(rx, now_us);
+            reset_stream(rx, now_us, rx->cfg.target_buf_ms);
         } else if (h->ver_type != rx->type) {
             return MW_INVALID_FRAME;
         } else {
             ts = rx->newest_ts + mw_seq_delta(h->ts_samples, (uint32_t)rx->newest_ts);
             int64_t ahead = mw_seq_delta(h->seq, rx->next_seq);
             if ((rx->started && ahead < 0) || seq_delta <= -JITTER_SLOTS) {
-                COUNT(rx, packets);
-                COUNT(rx, late);
-                record_late_pressure(rx, now_us);
-                return MW_OK;
-            }
-            int64_t backlog = ts - rx->next_ts + (int64_t)fifo_depth(rx) + rx->output_pending;
-            if (ahead >= JITTER_SLOTS ||
-                (seq_delta > 0 && (backlog > (rx->target_ms + 80) * 48 ||
-                                   ts < rx->newest_ts))) {
-                COUNT(rx, overruns);
-                reset_stream(rx, now_us);
+                if (seq_delta <= 0 || !sustained_late(rx, h, now_us)) {
+                    COUNT(rx, packets);
+                    COUNT(rx, late);
+                    record_late_pressure(rx, now_us);
+                    return MW_OK;
+                }
+                reset_stream(rx, now_us, rx->target_ms);
+                rx->recovering = true;
+            } else {
+                rx->late = (late_run){0};
+                int64_t backlog = ts - rx->next_ts + (int64_t)fifo_depth(rx) + rx->output_pending;
+                if (ahead >= JITTER_SLOTS ||
+                    (seq_delta > 0 && (backlog > (rx->target_ms + 80) * 48 ||
+                                       ts < rx->newest_ts))) {
+                    COUNT(rx, overruns);
+                    reset_stream(rx, now_us, rx->cfg.target_buf_ms);
+                }
             }
         }
     }
@@ -370,6 +417,12 @@ int32_t mw_receiver_push_packet(mw_receiver_t *rx, const mw_frame_header_t *h,
         rx->first_arrival_us = rx->newest_arrival_us = now_us;
         rx->newest_ts = rx->next_ts = ts;
         rx->newest_seq = rx->next_seq = h->seq;
+        /* Prime from the triggering packet's contiguous RED history, if present. */
+        if (rx->recovering) {
+            rx->next_seq -= count - 1;
+            for (unsigned i = 1; i < count; ++i)
+                rx->next_ts -= frames[i];
+        }
         rx->last_frames = (uint16_t)frames[0];
         rx->last_pressure_us = now_us;
         mw_drift_source(&rx->drift, now_us, ts);
@@ -604,7 +657,7 @@ int32_t mw_receiver_process(mw_receiver_t *rx, uint64_t now_us)
         PUBLISH(rx, drift_ppm, (float)rx->drift.drift_ppm);
     }
 
-    if (rx->pending_padding && fifo_free(rx) >= MW_BLOCK) {
+    if (!rx->eos && rx->pending_padding && fifo_free(rx) >= MW_BLOCK + rx->output_pending) {
         publish_pending(rx);
         float padding[MW_BLOCK * MW_CHANNELS] = {0};
         unsigned count = rx->pending_padding > MW_BLOCK ? MW_BLOCK : rx->pending_padding;
@@ -640,6 +693,7 @@ int32_t mw_receiver_process(mw_receiver_t *rx, uint64_t now_us)
         if (!p || !p->primary)
             COUNT(rx, lost);
         if (!p) {
+            rx->plc_samples += frames;
             COUNT(rx, plc);
             record_late_pressure(rx, now_us);
         } else if (!p->primary) {
@@ -648,6 +702,8 @@ int32_t mw_receiver_process(mw_receiver_t *rx, uint64_t now_us)
 
         int status = decode_packet(rx, p, frames);
         if (p) {
+            rx->plc_samples = 0;
+            rx->late = (late_run){0};
             rx->next_ts = p->ts;
             rx->eos = (p->flags & MW_FLAG_EOS) != 0;
             p->size = 0;
@@ -671,7 +727,12 @@ int32_t mw_receiver_process(mw_receiver_t *rx, uint64_t now_us)
             return MW_CODEC_ERROR;
         depth = (int)fifo_depth(rx);
     }
-    if (!rx->primed && (depth >= target || (rx->eos && depth > 0))) {
+    /* After a slip, let a full target interval elapse before exposing the FIFO.
+       Otherwise a fast callback can consume the last quantum just before arrival. */
+    bool buffered = depth >= target && (!rx->recovering ||
+                    now_us - rx->first_arrival_us >= (uint64_t)rx->target_ms * 1000);
+    if (!rx->primed && (buffered || (rx->eos && depth > 0))) {
+        rx->recovering = false;
         rx->primed = true;
         atomic_store_explicit(&rx->ready, true, memory_order_release);
     }
