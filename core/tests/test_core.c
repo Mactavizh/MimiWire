@@ -552,6 +552,296 @@ static void run_soak(bool impair)
     mw_chaos_destroy(link);
 }
 
+static void recovery_tone(float *pcm, unsigned hz)
+{
+    for (unsigned i = 0; i < MW_BLOCK; ++i)
+        pcm[2 * i] = pcm[2 * i + 1] = (float)(0.4 * sin(6.283185307179586 * hz * i / MW_RATE));
+}
+
+/* Squared amplitude of one DFT bin. Both tones span whole cycles in 5 and 10 ms. */
+static double tone_power(const float *pcm, unsigned frames, unsigned hz)
+{
+    double re = 0, im = 0;
+    for (unsigned i = 0; i < frames; ++i) {
+        double phase = 6.283185307179586 * hz * i / MW_RATE;
+        re += pcm[2 * i] * cos(phase);
+        im += pcm[2 * i] * sin(phase);
+    }
+    return 4 * (re * re + im * im) / (frames * frames);
+}
+
+static bool hears_tone(const float *pcm, unsigned frames, unsigned hz)
+{
+    double power = tone_power(pcm, frames, hz);
+    return power > 0.04 && power > 16 * tone_power(pcm, frames, hz == 800 ? 1200 : 800);
+}
+
+static void pcm_tone(uint8_t *wire, unsigned hz)
+{
+    float pcm[MW_BLOCK * 2];
+    recovery_tone(pcm, hz);
+    for (unsigned i = 0; i < MW_BLOCK * 2; ++i)
+        mw_write_le16(wire + 2 * i, (uint16_t)(int16_t)lroundf(pcm[i] * 32767));
+}
+
+static bool check_capture_pause(mw_codec_t codec, unsigned gap, bool jump)
+{
+    /* The longer pause also exercises adaptive padding and wrap during the late run. */
+    const bool wrap = gap == 50;
+    const mw_receiver_config_t cfg = {30, 20, 60, wrap, 0, 1};
+    mw_encoder_config_t ec = opus_cfg;
+    ec.codec = codec;
+    if (codec == MW_CODEC_PCM16)
+        ec.red_depth = 0;
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    mw_encoder_t *enc = mw_encoder_create(&ec);
+    CHECK(rx && enc);
+    float input[MW_BLOCK * 2], out[MW_BLOCK * 2];
+    uint8_t bytes[MW_MAX_PAYLOAD];
+    const unsigned pause = wrap ? 12 : 50, resume = pause + gap;
+    const uint32_t first = wrap ? 0xfffffff0u : 0;
+    uint32_t ts = wrap ? 0u - (16 + (jump ? gap : 0)) * MW_BLOCK : 0;
+    unsigned good = 0, first_good = 0;
+    mw_receiver_stats_t st;
+    for (unsigned i = 0; i < resume + 50; ++i) {
+        uint64_t now = i * 10000u;
+        if (i < pause || i >= resume) {
+            uint32_t seq = first + i - (i >= resume ? gap : 0);
+            if (i == resume && jump)
+                ts += gap * MW_BLOCK;
+            recovery_tone(input, i < pause ? 800 : 1200);
+            mw_frame_header_t h;
+            CHECK(mw_encoder_encode(enc, input, MW_BLOCK, ts, seq, &h, bytes, sizeof(bytes)) == MW_OK);
+            CHECK(mw_receiver_push_packet(rx, &h, bytes, h.payload_len, now) == MW_OK);
+            ts += MW_BLOCK;
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        if (i == pause - 1)
+            CHECK(hears_tone(out, MW_BLOCK, 800));
+        if (i == resume - 1) {
+            mw_receiver_get_stats(rx, &st);
+            CHECK(st.plc_frames >= 15 && st.target_buf_ms == (wrap ? 60 : 30));
+        }
+        if (i >= resume && hears_tone(out, MW_BLOCK, 1200)) {
+            if (!first_good)
+                first_good = (i - resume) * 10;
+            if (i >= resume + 20)
+                ++good;
+        }
+    }
+    mw_receiver_get_stats(rx, &st);
+    printf("A02 %s %u ms %s%s: 1200 Hz %u/30, first=%u ms (0=none), late=%llu, PLC=%llu, "
+           "RED=%llu, target=%.0f ms\n", codec == MW_CODEC_OPUS ? "Opus" : "PCM", gap * 10,
+           jump ? "jump" : "continuous", wrap ? "+wrap" : "", good, first_good,
+           (unsigned long long)st.rx_late_packets, (unsigned long long)st.plc_frames,
+           (unsigned long long)st.red_recovered, st.target_buf_ms);
+    mw_receiver_destroy(rx);
+    mw_encoder_destroy(enc);
+    return first_good && first_good <= 180 && good == 30 && !st.overruns &&
+           st.target_buf_ms == (wrap ? 60 : 30) && st.rx_late_packets < 15 &&
+           (codec != MW_CODEC_OPUS || st.red_recovered > 0);
+}
+
+static bool check_fast_render(void)
+{
+    /* ChaosLink caps clocks at 200 ppm. Schedule callbacks independently of the 1 ms worker. */
+    const mw_receiver_config_t cfg = {20, 20, 20, 0, 0, 1};
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    CHECK(rx);
+    uint8_t wire[4 * MW_BLOCK];
+    pcm_tone(wire, 800);
+    enum { QUANTUM = MW_BLOCK / 2, SWITCH_US = 60000000, END_US = 120000000 };
+    float out[QUANTUM * 2];
+    uint64_t worker = 0, rendered = 0;
+    unsigned good = 0, checked = 0;
+    for (;;) {
+        uint64_t render = (uint64_t)llround(rendered * 1e6 / (MW_RATE * 1.000350));
+        uint64_t now = earliest(worker, render);
+        if (now >= END_US)
+            break;
+        if (now == worker) {
+            if (now == SWITCH_US)
+                pcm_tone(wire, 1200);
+            if (now % 10000 == 0) {
+                uint32_t seq = (uint32_t)(now / 10000);
+                send_pcm(rx, seq, seq * MW_BLOCK, 0, 0, wire, now);
+            }
+            CHECK(mw_receiver_process(rx, now) == MW_OK);
+            worker += 1000;
+        }
+        if (now == render) {
+            CHECK(mw_receiver_pull_audio(rx, out, QUANTUM, rendered, now) == MW_OK);
+            if (rendered == MW_RATE / 2)
+                CHECK(hears_tone(out, QUANTUM, 800));
+            if (now >= SWITCH_US + 200000) {
+                good += hears_tone(out, QUANTUM, 1200);
+                ++checked;
+            }
+            rendered += QUANTUM;
+        }
+    }
+    mw_receiver_stats_t st;
+    mw_receiver_get_stats(rx, &st);
+    printf("R-03 fixed 20 ms +350 ppm 120 s: 1200 Hz %u/%u, late=%llu, PLC=%llu, "
+           "underruns=%llu, overruns=%llu\n", good, checked, (unsigned long long)st.rx_late_packets,
+           (unsigned long long)st.plc_frames, (unsigned long long)st.underruns,
+           (unsigned long long)st.overruns);
+    mw_receiver_destroy(rx);
+    return good * 100 >= checked * 98 && hears_tone(out, QUANTUM, 1200) && !st.overruns;
+}
+
+static void check_delayed_burst(bool reorder)
+{
+    const mw_receiver_config_t cfg = receiver_config(30);
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    CHECK(rx);
+    uint8_t wire[4 * MW_BLOCK];
+    pcm_tone(wire, 800);
+    float out[MW_BLOCK * 2];
+    mw_receiver_stats_t st;
+    for (unsigned i = 0; i <= 200; ++i) {
+        uint64_t now = i * 10000u;
+        if (i == 115) {
+            /* next_seq is 113. A reset would consume a late packet and flush the FIFO. */
+            mw_receiver_get_stats(rx, &st);
+            CHECK(st.plc_frames == 13 && st.actual_buf_ms > 0);
+            for (unsigned j = 100; j <= 115; ++j) {
+                unsigned seq = reorder ? (j ^ 1u) : j;
+                send_pcm(rx, seq, seq * MW_BLOCK, 0, 0, wire, now);
+                mw_receiver_get_stats(rx, &st);
+                CHECK(st.actual_buf_ms > 0);
+            }
+            CHECK(st.rx_late_packets == 13 && st.rx_packets == 116);
+        } else if (i < 100 || i > 115) {
+            send_pcm(rx, i, i * MW_BLOCK, 0, 0, wire, now);
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        if (i >= 3) {
+            CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+            if ((i >= 5 && i < 100) || i >= 117)
+                CHECK(hears_tone(out, MW_BLOCK, 800));
+        }
+    }
+    mw_receiver_get_stats(rx, &st);
+    CHECK(st.rx_packets == 201 && st.rx_late_packets == 13 && st.plc_frames == 13);
+    CHECK(!st.overruns && !st.underruns);
+    printf("Burst %s 100..115: 13 late, 116..200 accepted 85/85, 0 resets, 0 overruns\n",
+           reorder ? "reordered" : "ordered");
+    mw_receiver_destroy(rx);
+}
+
+static bool check_late_guards(void)
+{
+    const mw_receiver_config_t cfg = receiver_config(30);
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    CHECK(rx);
+    uint8_t wire[4 * MW_BLOCK];
+    pcm_tone(wire, 800);
+    float out[MW_BLOCK * 2];
+    mw_receiver_stats_t st;
+    for (unsigned i = 0; i < 100; ++i) {
+        uint64_t now = i * 10000u;
+        /* Single and multiple losses, plus packet 51 delivered early. */
+        if (i != 20 && (i < 40 || i > 42) && i != 51) {
+            if (i == 50)
+                send_pcm(rx, 51, 51 * MW_BLOCK, 255, 0, wire, now);
+            send_pcm(rx, i, i * MW_BLOCK, i < 60 ? 255 : 0, i == 99 ? MW_FLAG_EOS : 0, wire, now);
+            if (i == 60)
+                send_pcm(rx, 59, 59 * MW_BLOCK, 255, 0, wire, now);
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        if (i == 58 || i == 95)
+            CHECK(hears_tone(out, MW_BLOCK, 800));
+    }
+    mw_receiver_get_stats(rx, &st);
+    CHECK(st.plc_frames == 4 && st.rx_late_packets == 1 && !st.overruns);
+    bool silent = true;
+    for (unsigned i = 100; i < 140; ++i) {
+        uint64_t now = i * 10000u;
+        /* Delayed pre-EOS media, then unsignalled same-epoch traffic after stop. */
+        uint32_t seq = i < 120 ? i - 30 : i;
+        send_pcm(rx, seq, seq * MW_BLOCK, 0, 0, wire, now);
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        if (i >= 105)
+            for (unsigned j = 0; j < MW_BLOCK * 2; ++j)
+                silent &= out[j] == 0;
+    }
+    mw_receiver_get_stats(rx, &st);
+    printf("Guards: loss=4, reorder, epoch 255->0, post-EOS late=%llu/40, silent=%s\n",
+           (unsigned long long)st.rx_late_packets - 1, silent ? "yes" : "no");
+    mw_receiver_destroy(rx);
+    return silent && st.rx_late_packets == 41 && st.plc_frames == 4 && !st.overruns;
+}
+
+/* Two short late runs separated by catch-up must not combine. Neither a frozen
+   sample clock nor a burst after a long idle period establishes a live stream. */
+static bool check_candidate_guards(void)
+{
+    const mw_receiver_config_t cfg = receiver_config(30);
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    CHECK(rx);
+    uint8_t wire[4 * MW_BLOCK];
+    pcm_tone(wire, 800);
+    float out[MW_BLOCK * 2];
+    mw_receiver_stats_t st;
+    unsigned late = 0;
+    bool valid = true;
+    for (unsigned i = 0; i < 140; ++i) {
+        uint64_t now = i * 10000u;
+        if (i < 20 || i == 50 || i == 80 || i >= 130) {
+            send_pcm(rx, i, i * MW_BLOCK, 0, 0, wire, now);
+        } else if ((i >= 40 && i < 45) || (i >= 70 && i < 75)) {
+            send_pcm(rx, i - 15, (i - 15) * MW_BLOCK, 0, 0, wire, now);
+            ++late;
+        } else if (i >= 100 && i < 115) {
+            send_pcm(rx, i - 15, 85 * MW_BLOCK, 0, 0, wire, now);
+            ++late;
+        } else if (i == 125) {
+            for (uint32_t seq = 100; seq < 120; ++seq) {
+                send_pcm(rx, seq, seq * MW_BLOCK, 0, 0, wire, now);
+                ++late;
+            }
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        mw_receiver_get_stats(rx, &st);
+        valid &= st.rx_late_packets == late && !st.overruns;
+    }
+    CHECK(hears_tone(out, MW_BLOCK, 800));
+    mw_frame_header_t h = {MW_TYPE_PCM, 0, 3, 0, 140, 140 * MW_BLOCK, 4 * MW_BLOCK, MW_BLOCK};
+    CHECK(mw_receiver_push_packet(rx, &h, wire, h.payload_len, 1400000) == MW_INVALID_FRAME);
+    const uint8_t opus[] = {0xf8, 0xff, 0xfe};
+    h = (mw_frame_header_t){MW_TYPE_OPUS, 0, 2, 0, 140, 140 * MW_BLOCK, sizeof(opus), 0};
+    CHECK(mw_receiver_push_packet(rx, &h, opus, sizeof(opus), 1400000) == MW_INVALID_FRAME);
+    send_pcm(rx, 140, 140 * MW_BLOCK, 255, 0, wire, 1400000);
+    mw_receiver_get_stats(rx, &st);
+    printf("Candidate guards: catch-up, frozen timestamp, idle burst=%s, stale epoch=%s\n",
+           valid ? "ok" : "reset", st.rx_late_packets == late + 1 ? "discarded" : "accepted");
+    mw_receiver_destroy(rx);
+    return valid && st.rx_late_packets == late + 1 && st.actual_buf_ms > 0;
+}
+
+static void check_recovery(void)
+{
+    bool passed = true;
+    for (unsigned gap = 25; gap <= 50; gap += 25) {
+        for (unsigned jump = 0; jump <= 1; ++jump) {
+            passed &= check_capture_pause(MW_CODEC_OPUS, gap, jump);
+            passed &= check_capture_pause(MW_CODEC_PCM16, gap, jump);
+        }
+    }
+    passed &= check_fast_render();
+    check_delayed_burst(false);
+    check_delayed_burst(true);
+    passed &= check_late_guards();
+    passed &= check_candidate_guards();
+    fflush(stdout);
+    CHECK(passed);
+}
+
 int main(void)
 {
     check_encoder();
@@ -564,5 +854,6 @@ int main(void)
     fflush(stdout);
     run_soak(false);
     run_soak(true);
+    check_recovery();
     return 0;
 }
