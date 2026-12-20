@@ -9,11 +9,13 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -28,9 +30,12 @@ class MimiWireServerListenerTest {
     private var delayMs = 2L
     private var mode = TransportMode.LAN_SPLIT_UDP
     private val pc = ProtocolCrypto.generateKey()
+    private val fingerprint = ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(pc.public))
+    private val qr = QrPairing()
+    private var beforeBind: () -> Unit = {}
     private val store by lazy {
         FileIdentityStore(temp.newFolder().toPath()).apply {
-            pair(ProtocolCrypto.fingerprint(ProtocolCrypto.exportPoint(pc.public)))
+            pair(fingerprint)
         }
     }
 
@@ -84,7 +89,10 @@ class MimiWireServerListenerTest {
     @Volatile private var refuseMedia = false
     private val sockets = object : ListenerSockets() {
         override fun tcp() = FaultTcp(tcpFaults).also { tcp.add(it) }
-        override fun bindTcp(socket: ServerSocket) = socket.bind(InetSocketAddress(host, 0))
+        override fun bindTcp(socket: ServerSocket) {
+            beforeBind()
+            socket.bind(InetSocketAddress(host, 0))
+        }
         override fun media(): FaultUdp {
             mediaBinds.incrementAndGet()
             if (refuseMedia) throw IOException("media bind fault")
@@ -101,9 +109,9 @@ class MimiWireServerListenerTest {
         }
     }
 
-    private fun server() = MimiWireServer(store, QrPairing(), "phone", "test",
-        onLink = { links.add(it) }, onBluetoothListening = {}, onSas = {}, onLanStreaming = {},
-        onFailure = { failures.add(it) }, onPeerStreamStop = { _, _, _ -> }, authorizeSas = { false },
+    private fun server() = MimiWireServer(store, qr, "phone", "test",
+        onLink = { links.add(it) }, onBluetoothListening = {}, onSas = { it?.resolve(true) }, onLanStreaming = {},
+        onFailure = { failures.add(it) }, onPeerStreamStop = { _, _, _ -> }, authorizeSas = { true },
         onMicRequest = { _, _, _ -> }, onPlaybackChanged = {}, onRootPlaybackRequested = {},
         selectedPreset = { null }, elapsedMs = { monotonicUs() / 1_000 }, sockets = sockets,
         retryDelayMs = { delays.add(Thread.currentThread() to it); delayMs },
@@ -197,7 +205,108 @@ class MimiWireServerListenerTest {
         assertTrue(delays.isEmpty() && failures.isEmpty())
     }
 
-    private fun connect(client: Socket): SessionKeys {
+    @Test fun closeDoesNotWaitForBindAndLateSocketIsRetired() {
+        val opening = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        beforeBind = {
+            opening.countDown()
+            release.await()
+        }
+        server().use { server ->
+            server.start()
+            try {
+                assertTrue(opening.await(2, TimeUnit.SECONDS))
+                thread(isDaemon = true) { server.close() }.stopped()
+            } finally {
+                release.countDown()
+            }
+            await { tcp.single().isClosed }
+            assertNull(tcp.single().reader)
+            assertTrue(failures.isEmpty())
+        }
+    }
+
+    @Test fun bluetoothRestartDuringTeardownRunsOnce() {
+        val runs = AtomicInteger()
+        val workers = LinkedBlockingQueue<Thread>()
+        val release = CountDownLatch(1)
+        val worker = {
+            runs.incrementAndGet()
+            workers.add(Thread.currentThread())
+            release.await()
+        }
+        server().use { server ->
+            server.start()
+            try {
+                server.startBluetoothListener(worker)
+                val first = checkNotNull(workers.poll(2, TimeUnit.SECONDS))
+                repeat(2) { server.startBluetoothListener(worker) }
+                release.countDown()
+                first.stopped()
+                checkNotNull(workers.poll(2, TimeUnit.SECONDS)).stopped()
+                assertEquals(2, runs.get())
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test fun absentMediaReturnsBusyBeforeLanHandshake() {
+        refuseMedia = true
+        delayMs = 60_000
+        server().use { server ->
+            server.start()
+            await { tcp.firstOrNull()?.listening?.count == 0L && mediaBinds.get() > 0 }
+            for (pairing in 0..2) {
+                links.clear()
+                Socket(host, tcp.single().localPort).use { client ->
+                    client.soTimeout = 3_000
+                    HandshakeServer.writeMessage(client.getOutputStream(),
+                        byteArrayOf(1, 2, pairing.toByte(), mode.ordinal.toByte()) + ByteArray(32))
+                    assertArrayEquals(byteArrayOf(2, 4), HandshakeServer.readMessage(client.getInputStream()))
+                }
+                await { links.any { it.state == "Disconnected" } }
+            }
+            assertTrue(store.isPaired(fingerprint))
+        }
+    }
+
+    @Test fun mediaLostBeforeQrFinishPreservesOfferAndPinState() = loseMediaBeforeFinish(1)
+
+    @Test fun mediaLostBeforeSasFinishDoesNotPin() = loseMediaBeforeFinish(2)
+
+    private fun loseMediaBeforeFinish(pairing: Int) {
+        store.forgetPeers()
+        val secret = if (pairing == 1) ByteArray(32) { it.toByte() } else ByteArray(0)
+        val offer = if (pairing == 1) checkNotNull(qr.armJsonReturningOffer("""
+            {"v":2,"id":"00000000-0000-0000-0000-000000000001","port":49160,"ips":[],
+             "pub_fp_sha256_b64":"$fingerprint","qr_secret_b64":"${Base64.getEncoder().encodeToString(secret)}"}
+        """)) else null
+        delayMs = 60_000
+        server().use { server ->
+            server.start()
+            ready()
+            Socket(host, tcp.single().localPort).use { client ->
+                sendFinish(client, pairing, secret) {
+                    media.single().close()
+                    assertNotNull(delays.poll(2, TimeUnit.SECONDS))
+                }.zeroize()
+                assertEquals(-1, client.getInputStream().read())
+                await { links.any { it.state == "Disconnected" } }
+                assertFalse(store.isPaired(fingerprint))
+                if (offer != null) {
+                    val copy = ByteArray(32)
+                    assertSame(offer, qr.match(fingerprint, copy))
+                    assertArrayEquals(secret, copy)
+                }
+            }
+        }
+        qr.clear()
+    }
+
+    private fun sendFinish(
+        client: Socket, pairing: Int, secret: ByteArray, beforeFinish: () -> Unit,
+    ): SessionKeys {
         client.soTimeout = 3_000
         val input = client.getInputStream()
         val output = client.getOutputStream()
@@ -206,20 +315,26 @@ class MimiWireServerListenerTest {
         val eph = ProtocolCrypto.exportPoint(ephemeral.public)
         val id = ProtocolCrypto.exportPoint(pc.public)
         val transport = mode.ordinal
-        HandshakeServer.writeMessage(output, byteArrayOf(1, 2, 0, transport.toByte()) +
-            ProtocolCrypto.clientCommit(0, transport, nonce, eph, id))
+        HandshakeServer.writeMessage(output, byteArrayOf(1, 2, pairing.toByte(), transport.toByte()) +
+            ProtocolCrypto.clientCommit(pairing, transport, nonce, eph, id))
         val hello = HandshakeServer.readMessage(input, 166)
         HandshakeServer.writeMessage(output, byteArrayOf(3) + nonce + eph + id)
         val auth = HandshakeServer.readMessage(input, 66)
         val serverEph = hello.copyOfRange(34, 99)
-        val hash = ProtocolCrypto.sha256(ProtocolCrypto.transcript(0, transport, hello.le16(164), nonce,
-            eph, id, hello.copyOfRange(2, 34), serverEph, hello.copyOfRange(99, 164), ByteArray(0)))
+        val hash = ProtocolCrypto.sha256(ProtocolCrypto.transcript(pairing, transport, hello.le16(164), nonce,
+            eph, id, hello.copyOfRange(2, 34), serverEph, hello.copyOfRange(99, 164), secret))
         assertTrue(ProtocolCrypto.verify(ProtocolCrypto.importPoint(hello.copyOfRange(99, 164)), true,
             hash, auth.copyOfRange(2, 66)))
+        beforeFinish()
         HandshakeServer.writeMessage(output, byteArrayOf(5, 0) + ProtocolCrypto.sign(pc.private, false, hash))
-        assertArrayEquals(byteArrayOf(6, 0), HandshakeServer.readMessage(input, 2))
-        val keys = ProtocolCrypto.derive(ProtocolCrypto.sharedSecret(ephemeral.private,
+        return ProtocolCrypto.derive(ProtocolCrypto.sharedSecret(ephemeral.private,
             ProtocolCrypto.importPoint(serverEph)), hash)
+    }
+
+    private fun connect(client: Socket): SessionKeys {
+        val keys = sendFinish(client, 0, ByteArray(0)) {}
+        assertArrayEquals(byteArrayOf(6, 0), HandshakeServer.readMessage(client.getInputStream(), 2))
+        val output = client.getOutputStream()
         links.clear()
         val payload = """{"v":1,"op":"hello","device_name":"pc","device_id":"id","platform":"win11","app_ver":"test","capabilities":[]}""".toByteArray()
         val header = WireHeader(WireHeader.JSON, 0, 0, 0, 0, 0, payload.size, 0)

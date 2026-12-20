@@ -350,13 +350,14 @@ internal class HandshakeServer(
     private val random: SecureRandom = SecureRandom(),
     private val authorizeSas: () -> Boolean,
     private val allowedTransport: TransportMode? = null,
+    private val canUseTransport: (TransportMode) -> Boolean = { true },
     private val elapsedMs: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
 ) {
     fun run(
         input: InputStream, output: OutputStream,
         waitForFinish: (Int) -> Unit,
         writeVerifiedFinish: (String?, () -> Unit) -> Boolean = { _, write -> write(); true },
-        commitPairing: (() -> Boolean) -> Boolean? = { it() },
+        commitPairing: (TransportMode, () -> Boolean) -> Boolean? = { _, commit -> commit() },
     ): HandshakeResult? {
         val length = readLength(input)
         val discriminator = ByteArray(2).also { DataInputStream(input).readFully(it) }
@@ -374,7 +375,7 @@ internal class HandshakeServer(
         if (allowedTransport != null && transport != allowedTransport)
             throw FramingException("Transport mode does not match accepted link")
         require(transport == TransportMode.STREAM_MULTIPLEX || udpPort in 1..65535)
-        if (mode == 2 && !authorizeSas()) return status(output, 2, 4)
+        if (!canUseTransport(transport) || (mode == 2 && !authorizeSas())) return status(output, 2, 4)
 
         val identity = store.identity.keys
         val ephemeral = ProtocolCrypto.generateKey()
@@ -435,7 +436,7 @@ internal class HandshakeServer(
             }
             var handedOff = false
             try {
-                val committed = commitPairing {
+                val committed = commitPairing(transport) {
                     when {
                         offer != null -> qr.consume(offer) { store.pair(fingerprint) }
                         mode == 2 -> { store.pair(fingerprint); true }

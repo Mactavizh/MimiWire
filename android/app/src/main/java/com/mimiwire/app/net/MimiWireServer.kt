@@ -290,6 +290,7 @@ internal class MimiWireServer(
     private var acceptor: ServerSocket? = null
     private var bluetoothAcceptor: BluetoothServerSocket? = null
     private var bluetoothStarting = false
+    private var bluetoothRestartRequested = false
     private var linkTimer: Thread? = null
     private var discovery: DatagramSocket? = null
     private var media: DatagramSocket? = null
@@ -482,23 +483,40 @@ internal class MimiWireServer(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED) return
+        val app = context.applicationContext
+        startBluetoothListener {
+            val adapter = app.getSystemService(BluetoothManager::class.java)?.adapter ?: return@startBluetoothListener
+            supervise(open = {
+                if (adapter.isEnabled) adapter.listenUsingRfcommWithServiceRecord("MimiWire", SERVICE_UUID)
+                else null
+            }, publish = { socket ->
+                bluetoothAcceptor = socket
+                onBluetoothListening(socket != null)
+            }, isClosed = { !adapter.isEnabled }) { socket ->
+                acceptPeer(RfcommPeerConnection(socket.accept()))
+            }
+        }
+    }
+
+    internal fun startBluetoothListener(worker: () -> Unit) {
         synchronized(guard) {
-            if (closed.get() || bluetoothStarting || linkTimer == null) return
+            if (closed.get() || linkTimer == null) return
+            if (bluetoothStarting) {
+                bluetoothRestartRequested = true
+                return
+            }
             bluetoothStarting = true
             listen("mw-bt-listener", critical = false) {
                 try {
-                    val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return@listen
-                    supervise(open = {
-                        if (adapter.isEnabled) adapter.listenUsingRfcommWithServiceRecord("MimiWire", SERVICE_UUID)
-                        else null
-                    }, publish = { socket ->
-                        bluetoothAcceptor = socket
-                        onBluetoothListening(socket != null)
-                    }, isClosed = { !adapter.isEnabled }) { socket ->
-                        acceptPeer(RfcommPeerConnection(socket.accept()))
-                    }
+                    worker()
                 } finally {
-                    synchronized(guard) { bluetoothStarting = false }
+                    synchronized(guard) {
+                        bluetoothStarting = false
+                        // STATE_ON may have arrived while the old worker was exiting.
+                        val restart = bluetoothRestartRequested
+                        bluetoothRestartRequested = false
+                        if (!closed.get() && restart) startBluetoothListener(worker)
+                    }
                 }
             }
         }
@@ -539,11 +557,17 @@ internal class MimiWireServer(
         try {
             while (!closed.get()) {
                 try {
-                    val current = socket ?: synchronized(guard) {
+                    val current = socket ?: run {
                         if (closed.get()) return
                         val bound = open() ?: return
-                        socket = bound
-                        publish(bound)
+                        synchronized(guard) {
+                            if (closed.get()) {
+                                bound.close()
+                                return
+                            }
+                            socket = bound
+                            publish(bound)
+                        }
                         bound
                     }
                     step(current)
@@ -610,6 +634,10 @@ internal class MimiWireServer(
         }
     }
 
+    // Called under guard both at negotiation and immediately before pinning.
+    private fun transportReady(mode: TransportMode) =
+        mode != TransportMode.LAN_SPLIT_UDP || media?.isClosed == false
+
     private fun serve(connection: PeerConnection) {
         var connected: Session? = null
         try {
@@ -627,7 +655,7 @@ internal class MimiWireServer(
                     }
                 }
             }, authorizeSas = authorizeSas, allowedTransport = connection.expectedTransport,
-                elapsedMs = elapsedMs)
+                canUseTransport = { synchronized(guard) { transportReady(it) } }, elapsedMs = elapsedMs)
             val result = handshake.run(input, output, { timeout ->
                 synchronized(guard) {
                     if (pending === connection && sas == null) handshakeDeadline = monotonicUs() + timeout * 1_000L
@@ -635,10 +663,10 @@ internal class MimiWireServer(
                 connection.setReadTimeout(timeout)
             }, writeVerifiedFinish = { attemptId, write ->
                 writeHandshakeFinish(connection, attemptId, write)
-            }) { commit ->
+            }) { mode, commit ->
                 synchronized(guard) {
                     if (pending !== connection || connection.isClosed || closed.get() ||
-                        monotonicUs() > handshakeDeadline) null else commit()
+                        monotonicUs() > handshakeDeadline || !transportReady(mode)) null else commit()
                 }
             } ?: return
             val link = Session(connection, result)
@@ -647,7 +675,7 @@ internal class MimiWireServer(
             synchronized(guard) {
                 if (pending !== connection || connection.isClosed || closed.get() ||
                     !identity.isPaired(result.fingerprint)) return
-                if (link.mode == TransportMode.LAN_SPLIT_UDP && media?.isClosed != false) return
+                if (!transportReady(link.mode)) return
                 session = link
                 link.start()
             }
