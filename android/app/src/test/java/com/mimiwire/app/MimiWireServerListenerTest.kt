@@ -220,6 +220,7 @@ class MimiWireServerListenerTest {
         assertArrayEquals(byteArrayOf(6, 0), HandshakeServer.readMessage(input, 2))
         val keys = ProtocolCrypto.derive(ProtocolCrypto.sharedSecret(ephemeral.private,
             ProtocolCrypto.importPoint(serverEph)), hash)
+        links.clear()
         val payload = """{"v":1,"op":"hello","device_name":"pc","device_id":"id","platform":"win11","app_ver":"test","capabilities":[]}""".toByteArray()
         val header = WireHeader(WireHeader.JSON, 0, 0, 0, 0, 0, payload.size, 0)
         output.write(ProtocolCrypto.seal(keys.pcToPhone, 0, 0, header.bytes(), payload, prefixed = true))

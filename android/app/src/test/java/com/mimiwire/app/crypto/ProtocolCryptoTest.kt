@@ -26,7 +26,6 @@ import java.io.IOException
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.math.BigInteger
-import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -337,97 +336,95 @@ class ProtocolCryptoTest {
                 clock.get()
             },
         ).use { server ->
-            DatagramSocket(0, loopback).use { audio ->
-                ServerSocket(0, 3, loopback).use { listener ->
-                    Socket(loopback, listener.localPort).use { client ->
-                        client.soTimeout = 2_000
-                        listener.accept().use { accepted ->
-                            val peer = TcpPeerConnection(accepted)
-                            server.acceptPeer(object : PeerConnection by peer {
-                                override val isBluetooth get() = blockFinalFlush
-                                override fun setReadTimeout(ms: Int) {
-                                    if (!blockFinalFlush) peer.setReadTimeout(ms)
-                                }
-                                override fun close() {
-                                    peer.close()
-                                    closedDuringFlush.countDown()
-                                }
-                                override val outputStream = object : FilterOutputStream(peer.outputStream.buffered()) {
-                                    private var flushes = 0
-                                    override fun flush() {
-                                        if (blockFinalFlush && ++flushes == 3) {
-                                            oldReader.set(Thread.currentThread())
-                                            flushBlocked.countDown()
-                                            check(closedDuringFlush.await(3, TimeUnit.SECONDS))
-                                            check(releaseOldReader.await(3, TimeUnit.SECONDS))
-                                            throw IOException("Peer closed during RFCOMM flush")
-                                        }
-                                        super.flush()
+            ServerSocket(0, 3, loopback).use { listener ->
+                Socket(loopback, listener.localPort).use { client ->
+                    client.soTimeout = 2_000
+                    listener.accept().use { accepted ->
+                        val peer = TcpPeerConnection(accepted)
+                        server.acceptPeer(object : PeerConnection by peer {
+                            override val isBluetooth get() = blockFinalFlush
+                            override fun setReadTimeout(ms: Int) {
+                                if (!blockFinalFlush) peer.setReadTimeout(ms)
+                            }
+                            override fun close() {
+                                peer.close()
+                                closedDuringFlush.countDown()
+                            }
+                            override val outputStream = object : FilterOutputStream(peer.outputStream.buffered()) {
+                                private var flushes = 0
+                                override fun flush() {
+                                    if (blockFinalFlush && ++flushes == 3) {
+                                        oldReader.set(Thread.currentThread())
+                                        flushBlocked.countDown()
+                                        check(closedDuringFlush.await(3, TimeUnit.SECONDS))
+                                        check(releaseOldReader.await(3, TimeUnit.SECONDS))
+                                        throw IOException("Peer closed during RFCOMM flush")
                                     }
+                                    super.flush()
                                 }
-                            }, audio)
-                            val nonce = ByteArray(32)
-                            val eph = ProtocolCrypto.exportPoint(ProtocolCrypto.generateKey().public)
-                            val identity = ProtocolCrypto.generateKey()
-                            val id = ProtocolCrypto.exportPoint(identity.public)
-                            val output = client.getOutputStream()
-                            val input = client.getInputStream()
-                            HandshakeServer.writeMessage(output,
-                                byteArrayOf(1, 2, 2, 0) + ProtocolCrypto.clientCommit(2, 0, nonce, eph, id))
-                            val hello = HandshakeServer.readMessage(input, 166)
-                            HandshakeServer.writeMessage(output, byteArrayOf(3) + nonce + eph + id)
-                            val auth = HandshakeServer.readMessage(input, 66)
-                            assertEquals(0, auth.u8(1))
-                            assertTrue(challengeOffered.await(2, TimeUnit.SECONDS))
-                            val current = checkNotNull(challenge.get())
-                            if (pcConfirmsFirst) {
-                                val transcript = ProtocolCrypto.transcript(2, 0, hello.le16(164), nonce, eph, id,
-                                    hello.copyOfRange(2, 34), hello.copyOfRange(34, 99), hello.copyOfRange(99, 164), ByteArray(0))
-                                val signature = ProtocolCrypto.sign(identity.private, false, ProtocolCrypto.sha256(transcript))
-                                HandshakeServer.writeMessage(output, byteArrayOf(5, 0) + signature)
-                                assertTrue(waitingForPhone.await(2, TimeUnit.SECONDS))
                             }
-                            assertFalse(server.resolveSasAttempt("old-attempt", accepted = false))
-                            assertFalse(peer.isClosed)
-                            assertTrue(server.resolveSasAttempt(current.attemptId, accepted = false))
-                            if (blockFinalFlush) {
-                                assertTrue(flushBlocked.await(2, TimeUnit.SECONDS))
-                                clock.addAndGet(4_999)
-                                server.expireHandshake()
-                                assertFalse(peer.isClosed)
-                                assertEquals(current.attemptId, challenge.get()?.attemptId)
-                                clock.incrementAndGet()
-                                server.expireHandshake()
-                                assertTrue(peer.isClosed)
-                            } else if (pcConfirmsFirst) {
-                                assertArrayEquals(byteArrayOf(6, 2), HandshakeServer.readMessage(input, 2))
-                            } else {
-                                assertTrue(peer.isClosed)
-                                assertEquals(0L, disconnected.count)
-                            }
-                            assertEquals(-1, input.read())
-                            assertTrue(disconnected.await(2, TimeUnit.SECONDS))
-                            assertNull(challenge.get())
-                            assertFalse(FileIdentityStore(directory).isPaired(ProtocolCrypto.fingerprint(id)))
+                        })
+                        val nonce = ByteArray(32)
+                        val eph = ProtocolCrypto.exportPoint(ProtocolCrypto.generateKey().public)
+                        val identity = ProtocolCrypto.generateKey()
+                        val id = ProtocolCrypto.exportPoint(identity.public)
+                        val output = client.getOutputStream()
+                        val input = client.getInputStream()
+                        HandshakeServer.writeMessage(output,
+                            byteArrayOf(1, 2, 2, 0) + ProtocolCrypto.clientCommit(2, 0, nonce, eph, id))
+                        val hello = HandshakeServer.readMessage(input, 166)
+                        HandshakeServer.writeMessage(output, byteArrayOf(3) + nonce + eph + id)
+                        val auth = HandshakeServer.readMessage(input, 66)
+                        assertEquals(0, auth.u8(1))
+                        assertTrue(challengeOffered.await(2, TimeUnit.SECONDS))
+                        val current = checkNotNull(challenge.get())
+                        if (pcConfirmsFirst) {
+                            val transcript = ProtocolCrypto.transcript(2, 0, hello.le16(164), nonce, eph, id,
+                                hello.copyOfRange(2, 34), hello.copyOfRange(34, 99), hello.copyOfRange(99, 164), ByteArray(0))
+                            val signature = ProtocolCrypto.sign(identity.private, false, ProtocolCrypto.sha256(transcript))
+                            HandshakeServer.writeMessage(output, byteArrayOf(5, 0) + signature)
+                            assertTrue(waitingForPhone.await(2, TimeUnit.SECONDS))
                         }
-                        Socket(loopback, listener.localPort).use { retry ->
-                            retry.soTimeout = 2_000
-                            listener.accept().use { accepted ->
-                                server.acceptPeer(TcpPeerConnection(accepted), audio)
-                                if (blockFinalFlush) {
-                                    releaseOldReader.countDown()
-                                    val reader = checkNotNull(oldReader.get())
-                                    reader.join(2_000)
-                                    assertFalse(reader.isAlive)
-                                    Socket(loopback, listener.localPort).use { extra ->
-                                        extra.soTimeout = 2_000
-                                        server.acceptPeer(TcpPeerConnection(listener.accept()), audio)
-                                        assertArrayEquals(byteArrayOf(2, 4), HandshakeServer.readMessage(extra.getInputStream(), 2))
-                                    }
+                        assertFalse(server.resolveSasAttempt("old-attempt", accepted = false))
+                        assertFalse(peer.isClosed)
+                        assertTrue(server.resolveSasAttempt(current.attemptId, accepted = false))
+                        if (blockFinalFlush) {
+                            assertTrue(flushBlocked.await(2, TimeUnit.SECONDS))
+                            clock.addAndGet(4_999)
+                            server.expireHandshake()
+                            assertFalse(peer.isClosed)
+                            assertEquals(current.attemptId, challenge.get()?.attemptId)
+                            clock.incrementAndGet()
+                            server.expireHandshake()
+                            assertTrue(peer.isClosed)
+                        } else if (pcConfirmsFirst) {
+                            assertArrayEquals(byteArrayOf(6, 2), HandshakeServer.readMessage(input, 2))
+                        } else {
+                            assertTrue(peer.isClosed)
+                            assertEquals(0L, disconnected.count)
+                        }
+                        assertEquals(-1, input.read())
+                        assertTrue(disconnected.await(2, TimeUnit.SECONDS))
+                        assertNull(challenge.get())
+                        assertFalse(FileIdentityStore(directory).isPaired(ProtocolCrypto.fingerprint(id)))
+                    }
+                    Socket(loopback, listener.localPort).use { retry ->
+                        retry.soTimeout = 2_000
+                        listener.accept().use { accepted ->
+                            server.acceptPeer(TcpPeerConnection(accepted))
+                            if (blockFinalFlush) {
+                                releaseOldReader.countDown()
+                                val reader = checkNotNull(oldReader.get())
+                                reader.join(2_000)
+                                assertFalse(reader.isAlive)
+                                Socket(loopback, listener.localPort).use { extra ->
+                                    extra.soTimeout = 2_000
+                                    server.acceptPeer(TcpPeerConnection(listener.accept()))
+                                    assertArrayEquals(byteArrayOf(2, 4), HandshakeServer.readMessage(extra.getInputStream(), 2))
                                 }
-                                HandshakeServer.writeMessage(retry.getOutputStream(), byteArrayOf(1, 1))
-                                assertArrayEquals(byteArrayOf(2, 3), HandshakeServer.readMessage(retry.getInputStream(), 2))
                             }
+                            HandshakeServer.writeMessage(retry.getOutputStream(), byteArrayOf(1, 1))
+                            assertArrayEquals(byteArrayOf(2, 3), HandshakeServer.readMessage(retry.getInputStream(), 2))
                         }
                     }
                 }

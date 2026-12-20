@@ -48,6 +48,7 @@ import java.net.Socket
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -61,6 +62,9 @@ private const val AUDIO_DEADLINE_US = 30_000L
 private const val BLUETOOTH_AUDIO_DEADLINE_US = 60_000L
 private const val HANDSHAKE_TIMEOUT_MS = 5_000
 private const val LINK_TIMEOUT_US = 15_000_000L
+private const val SOCKET_FAILURE_LIMIT = 3
+private const val MAX_REBUILDS = 3
+private val retryDelays = longArrayOf(50, 100, 250, 500, 1_000)
 private const val AUDIO_CAPACITY = 16
 private const val CONTROL_CAPACITY = 32
 private val playbackStreams = listOf(2, 4)
@@ -277,10 +281,12 @@ internal class MimiWireServer(
     private val elapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val discoveryModel: String = "MimiWire Android",
     private val sockets: ListenerSockets = ListenerSockets(),
-    private val retryDelayMs: (Int) -> Long = { longArrayOf(50, 100, 250, 500, 1_000)[it.coerceAtMost(4)] },
+    private val retryDelayMs: (Int) -> Long = { retryDelays[it.coerceAtMost(retryDelays.lastIndex)] },
 ) : Closeable {
     private val guard = Any()
     private val closed = AtomicBoolean()
+    private val stopped = CountDownLatch(1)
+    private var failureReported = false
     private var acceptor: ServerSocket? = null
     private var bluetoothAcceptor: BluetoothServerSocket? = null
     private var bluetoothStarting = false
@@ -429,26 +435,44 @@ internal class MimiWireServer(
     }
 
     fun start(context: Context? = null) {
-        check(!closed.get())
         try {
             identity.identity
-            val tcp = sockets.tcp()
-            acceptor = tcp
-            sockets.bindTcp(tcp)
-            val probes = sockets.discovery()
-            discovery = probes
-            val audio = sockets.media()
-            media = audio
-            runCatching { audio.trafficClass = 0xB8 }
-            audio.sendBufferSize = 32_768
-            onLink(LinkInfo("Discovering"))
-            listen("mw-tcp-listener") { acceptTcp(tcp, audio) }
-            listen("mw-discovery") { discover(probes) }
-            listen("mw-udp") { receiveUdp(audio) }
-            linkTimer = listen("mw-link-timer") { monitorLink() }
+            synchronized(guard) {
+                check(!closed.get() && linkTimer == null)
+                onLink(LinkInfo("Discovering"))
+                listen("mw-tcp-listener") {
+                    supervise(::openTcp, { acceptor = it }, ServerSocket::isClosed, ::acceptTcp)
+                }
+                listen("mw-discovery", critical = false) { discover() }
+                listen("mw-udp") { receiveUdp() }
+                linkTimer = listen("mw-link-timer") { monitorLink() }
+            }
             if (context != null) enableBluetoothListener(context)
         } catch (error: Exception) {
             close()
+            throw error
+        }
+    }
+
+    private fun openTcp(): ServerSocket {
+        val socket = sockets.tcp()
+        try {
+            sockets.bindTcp(socket)
+            return socket
+        } catch (error: Exception) {
+            runCatching { socket.close() }
+            throw error
+        }
+    }
+
+    private fun openMedia(): DatagramSocket {
+        val socket = sockets.media()
+        try {
+            runCatching { socket.trafficClass = 0xB8 }
+            socket.sendBufferSize = 32_768
+            return socket
+        } catch (error: Exception) {
+            socket.close()
             throw error
         }
     }
@@ -458,81 +482,120 @@ internal class MimiWireServer(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED) return
-        val audio = synchronized(guard) {
-            if (closed.get() || bluetoothStarting || bluetoothAcceptor != null) return
-            (media ?: return).also { bluetoothStarting = true }
-        }
-        thread(name = "mw-bt-listener", isDaemon = true) {
-            var listener: BluetoothServerSocket? = null
-            try {
-                val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return@thread
-                if (!adapter.isEnabled) return@thread
-                val socket = adapter.listenUsingRfcommWithServiceRecord("MimiWire", SERVICE_UUID)
-                listener = socket
-                synchronized(guard) {
-                    if (closed.get()) return@thread
-                    bluetoothAcceptor = socket
-                    onBluetoothListening(true)
-                }
-                while (!closed.get()) acceptPeer(RfcommPeerConnection(socket.accept()), audio)
-            } catch (_: IOException) {
-                // Radio shutdown or SDP registration failure leaves TCP available.
-            } catch (_: SecurityException) {
-                // Permission can be revoked between the check and socket operations.
-            } finally {
-                runCatching { listener?.close() }
-                synchronized(guard) {
-                    bluetoothStarting = false
-                    if (bluetoothAcceptor != null) {
-                        bluetoothAcceptor = null
-                        onBluetoothListening(false)
+        synchronized(guard) {
+            if (closed.get() || bluetoothStarting || linkTimer == null) return
+            bluetoothStarting = true
+            listen("mw-bt-listener", critical = false) {
+                try {
+                    val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return@listen
+                    supervise(open = {
+                        if (adapter.isEnabled) adapter.listenUsingRfcommWithServiceRecord("MimiWire", SERVICE_UUID)
+                        else null
+                    }, publish = { socket ->
+                        bluetoothAcceptor = socket
+                        onBluetoothListening(socket != null)
+                    }, isClosed = { !adapter.isEnabled }) { socket ->
+                        acceptPeer(RfcommPeerConnection(socket.accept()))
                     }
+                } finally {
+                    synchronized(guard) { bluetoothStarting = false }
                 }
             }
         }
     }
 
-    private fun listen(name: String, action: () -> Unit): Thread =
+    private fun listen(name: String, critical: Boolean = true, action: () -> Unit): Thread =
         thread(name = name, isDaemon = true) {
             try {
                 action()
             } catch (error: Exception) {
-                if (!closed.get()) onFailure(error.message ?: name)
+                // SDP/permission loss and discovery exhaustion never stop the service.
+                synchronized(guard) {
+                    if (critical && !closed.get() && !failureReported) {
+                        failureReported = true
+                        onFailure(error.message ?: name)
+                    }
+                }
             }
         }
 
-    private fun discover(socket: DatagramSocket) {
+    // One worker owns each bind/retirement cycle. A successful bind alone is
+    // not progress: a replacement that immediately fails still spends the budget.
+    private fun <S : Closeable> supervise(
+        open: () -> S?, publish: (S?) -> Unit, isClosed: (S) -> Boolean, step: (S) -> Unit,
+    ) {
+        var socket: S? = null
+        var failures = 0
+        var socketFailures = 0
+        var rebuilds = 0
+
+        fun retire() = synchronized(guard) {
+            val old = socket ?: return@synchronized
+            socket = null
+            runCatching { old.close() }
+            if (!closed.get()) publish(null)
+        }
+
+        try {
+            while (!closed.get()) {
+                try {
+                    val current = socket ?: synchronized(guard) {
+                        if (closed.get()) return
+                        val bound = open() ?: return
+                        socket = bound
+                        publish(bound)
+                        bound
+                    }
+                    step(current)
+                    failures = 0
+                    socketFailures = 0
+                    rebuilds = 0
+                } catch (error: IOException) {
+                    if (closed.get()) return
+                    val current = socket
+                    if (current == null || isClosed(current) || ++socketFailures >= SOCKET_FAILURE_LIMIT) {
+                        retire()
+                        socketFailures = 0
+                        if (rebuilds++ >= MAX_REBUILDS) throw error
+                    }
+                    if (stopped.await(retryDelayMs(failures++), TimeUnit.MILLISECONDS)) return
+                }
+            }
+        } finally {
+            retire()
+        }
+    }
+
+    private fun discover() {
         val buffer = ByteArray(1025)
         val packet = DatagramPacket(buffer, buffer.size)
         val announce = control("announce").put("device_id", identity.identity.id)
             .put("device_name", discoveryModel).put("tcp_port", TCP_PORT).put("udp_port", UDP_PORT)
             .put("capabilities", capabilities()).toString().toByteArray()
-        while (!closed.get()) {
+        supervise(sockets::discovery, { discovery = it }, DatagramSocket::isClosed) { socket ->
             packet.length = buffer.size
             socket.receive(packet)
-            if (packet.length > 1024) continue
+            if (packet.length > 1024) return@supervise
             val probe = runCatching { JSONObject(String(buffer, 0, packet.length, Charsets.UTF_8)) }.getOrNull()
             if (probe?.opt("v") != 1 || probe.opt("op") != "discover" ||
-                probe.opt("client_id") !is String || probe.opt("client_name") !is String) continue
+                probe.opt("client_id") !is String || probe.opt("client_name") !is String) return@supervise
             socket.send(DatagramPacket(announce, announce.size, packet.socketAddress))
         }
     }
 
-    private fun acceptTcp(tcp: ServerSocket, audio: DatagramSocket) {
-        while (!closed.get()) {
-            val socket = tcp.accept()
-            try {
-                socket.tcpNoDelay = true
-                socket.sendBufferSize = 32_768
-            } catch (_: IOException) {
-                runCatching { socket.close() }
-                continue
-            }
-            acceptPeer(sockets.peer(socket), audio)
+    private fun acceptTcp(tcp: ServerSocket) {
+        val socket = tcp.accept()
+        try {
+            socket.tcpNoDelay = true
+            socket.sendBufferSize = 32_768
+        } catch (_: IOException) {
+            runCatching { socket.close() }
+            return
         }
+        acceptPeer(sockets.peer(socket))
     }
 
-    internal fun acceptPeer(connection: PeerConnection, audio: DatagramSocket) {
+    internal fun acceptPeer(connection: PeerConnection) {
         val accepted = synchronized(guard) {
             if (closed.get() || !handshakeSlot.accept(connection)) false else {
                 handshakeDeadline = monotonicUs() + HANDSHAKE_TIMEOUT_MS * 1_000L
@@ -541,13 +604,13 @@ internal class MimiWireServer(
             }
         }
         if (accepted) {
-            thread(name = "mw-control-reader", isDaemon = true) { serve(connection, audio) }
+            thread(name = "mw-control-reader", isDaemon = true) { serve(connection) }
         } else {
             runCatching { connection.use { if (!closed.get()) HandshakeServer.busy(it.outputStream) } }
         }
     }
 
-    private fun serve(connection: PeerConnection, audio: DatagramSocket) {
+    private fun serve(connection: PeerConnection) {
         var connected: Session? = null
         try {
             connection.setReadTimeout(HANDSHAKE_TIMEOUT_MS)
@@ -578,12 +641,13 @@ internal class MimiWireServer(
                         monotonicUs() > handshakeDeadline) null else commit()
                 }
             } ?: return
-            val link = Session(connection, audio, result)
+            val link = Session(connection, result)
             connected = link
             connection.setReadTimeout((LINK_TIMEOUT_US / 1_000).toInt())
             synchronized(guard) {
                 if (pending !== connection || connection.isClosed || closed.get() ||
                     !identity.isPaired(result.fingerprint)) return
+                if (link.mode == TransportMode.LAN_SPLIT_UDP && media?.isClosed != false) return
                 session = link
                 link.start()
             }
@@ -639,17 +703,23 @@ internal class MimiWireServer(
         }
     }
 
-    private fun receiveUdp(socket: DatagramSocket) {
+    private fun receiveUdp() {
         // One extra byte makes an oversized datagram distinguishable after truncation.
         val buffer = ByteArray(1233)
         val packet = DatagramPacket(buffer, buffer.size)
-        while (!closed.get()) {
+        supervise(::openMedia, { socket ->
+            // The port is exclusive. Retire the LAN session before rebinding;
+            // serve() cannot install another LAN session while media is absent.
+            media = socket
+            if (socket == null) session?.takeIf { it.mode == TransportMode.LAN_SPLIT_UDP }?.close()
+        }, DatagramSocket::isClosed) { socket ->
             packet.length = buffer.size
             socket.receive(packet)
             val active = synchronized(guard) { session }
-            if (active?.mode != TransportMode.LAN_SPLIT_UDP || active.closed.get()) continue
+            if (active?.mode != TransportMode.LAN_SPLIT_UDP || active.closed.get()) return@supervise
             val source = packet.socketAddress as InetSocketAddress
-            if (source.address != active.peerAddress || !wireSizeMatches(buffer, packet.length, LinkFraming.UDP)) continue
+            if (source.address != active.peerAddress || !wireSizeMatches(buffer, packet.length, LinkFraming.UDP))
+                return@supervise
             try {
                 active.receive(buffer.copyOf(packet.length), LinkFraming.UDP, source)
             } catch (_: IOException) {
@@ -788,12 +858,13 @@ internal class MimiWireServer(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
         val playbackToClose = synchronized(guard) {
+            if (!closed.compareAndSet(false, true)) return
+            stopped.countDown()
             sas?.resolve(false)
             handshakeSlot.challenge = null
             onSas(null)
-            acceptor?.close()
+            runCatching { acceptor?.close() }
             bluetoothAcceptor?.let {
                 runCatching { it.close() }
                 bluetoothAcceptor = null
@@ -837,7 +908,6 @@ internal class MimiWireServer(
 
     private inner class Session(
         private val connection: PeerConnection,
-        private val udp: DatagramSocket,
         handshake: HandshakeResult,
     ) : Closeable {
         val closed = AtomicBoolean()
@@ -886,6 +956,47 @@ internal class MimiWireServer(
             thread(name = "mw-stream-writer", isDaemon = true) { writeLoop() }
         }
 
+        // Only the writer updates this counter. Keep it across expired audio
+        // frames so short deadlines cannot mask a permanently broken sender.
+        private var sendFailures = 0
+
+        private fun sendUdp(frame: QueuedFrame, destination: InetSocketAddress): Boolean {
+            val packet = DatagramPacket(frame.bytes, frame.bytes.size, destination)
+            while (!closed.get()) {
+                val socket = synchronized(guard) {
+                    if (session !== this || closed.get()) return false
+                    media ?: return false
+                }
+                try {
+                    socket.send(packet)
+                    sendFailures = 0
+                    return true
+                } catch (_: IOException) {
+                    if (closed.get()) return false
+                    if (socket.isClosed || ++sendFailures >= SOCKET_FAILURE_LIMIT) {
+                        // Wake the sole rebinder in receiveUdp. A retired writer
+                        // must never invalidate a replacement socket or session.
+                        synchronized(guard) {
+                            if (session === this && media === socket) {
+                                socket.close()
+                                close()
+                            }
+                        }
+                        return false
+                    }
+                    if (stopped.await(retryDelayMs(sendFailures - 1), TimeUnit.MILLISECONDS)) return false
+                    val target = frame.audioTarget
+                    if (target != null && streamTarget(target.streamId) !== target) return false
+                    val now = monotonicUs()
+                    if (now > frame.deadlineUs) {
+                        if (target != null) outbound[target.streamId].recordExpiry(now)
+                        return false
+                    }
+                }
+            }
+            return false
+        }
+
         private fun writeLoop() {
             try {
                 val output = connection.outputStream
@@ -900,7 +1011,7 @@ internal class MimiWireServer(
                         continue
                     }
                     if (frame.udpDestination != null) {
-                        udp.send(DatagramPacket(frame.bytes, frame.bytes.size, frame.udpDestination))
+                        if (!sendUdp(frame, frame.udpDestination)) continue
                     } else {
                         for (offset in frame.bytes.indices step maxChunk) {
                             output.write(frame.bytes, offset, minOf(maxChunk, frame.bytes.size - offset))
