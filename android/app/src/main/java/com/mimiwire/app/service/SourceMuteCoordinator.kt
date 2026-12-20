@@ -38,10 +38,13 @@ internal class SourceMuteCoordinator(private val backend: VolumeBackend) {
     var sourceMuteInfoHint: String? = null
         private set
     private var restoreError: String? = null
-    val lastHint: String? get() = legacyActionError
-        ?: legacyRestoreVolume?.let { "检测到旧版 MimiWire 音量恢复记录（原音量 $it），请确认当前输出设备后选择恢复或清除" }
-        ?: restoreError
-        ?: if (sourceMuteCleanupPending) "上次恢复记录尚未清理完成，返回前台后将重试" else sourceMuteInfoHint
+    val lastHint: String? get() = when {
+        sourceMuteRestorePending -> restoreError ?: "检测到上次未完成的手机静音记录。请确认当前输出设备后恢复声音，或清除记录并保持静音。"
+        sourceMuteCleanupPending -> "静音记录尚未清理完成，返回前台后将重试"
+        else -> legacyActionError
+            ?: legacyRestoreVolume?.let { "检测到旧版 MimiWire 音量恢复记录（原音量 $it），请确认当前输出设备后选择恢复或清除" }
+            ?: sourceMuteInfoHint
+    }
 
     fun dashboard(state: Dashboard): Dashboard = state.copy(
         sourceMuteActive = sourceMuteActive,
@@ -60,13 +63,19 @@ internal class SourceMuteCoordinator(private val backend: VolumeBackend) {
 
     fun apply(wantMute: Boolean, playbackActive: Boolean) {
         sourceMuteInfoHint = null
+        if (!ownedMute) {
+            reconcilePending()
+            if (cleanupOnly || backend.hasPendingUnmute()) {
+                backend.setPlaybackIsolation(false)
+                return
+            }
+        }
         if (!wantMute) {
             val wasOwned = ownedMute
             ownedMute = false
             savedBaselineIsoVol = -1
             backend.setPlaybackIsolation(false)
-            if (cleanupOnly) clearPendingTracked()
-            else if (wasOwned || backend.hasPendingUnmute()) restoreUnmute()
+            if (wasOwned) restoreUnmute()
             return
         }
         if (playbackActive && !backend.supportsIsolation()) {
@@ -97,17 +106,7 @@ internal class SourceMuteCoordinator(private val backend: VolumeBackend) {
             return
         }
 
-        if (cleanupOnly) {
-            clearPendingTracked()
-            if (pendingCleanupFailed) {
-                backend.setPlaybackIsolation(false)
-                sourceMuteInfoHint = "上次恢复记录尚未清理完成，已跳过静音"
-                return
-            }
-        }
-
-        // Finish any deferred v1.0 legacy volume restore or v1.1 unmute before taking new ownership.
-        if (hasLegacyPending || (backend.hasPendingUnmute() && !restoreUnmute())) {
+        if (hasLegacyPending) {
             backend.setPlaybackIsolation(false)
             return
         }
@@ -166,12 +165,19 @@ internal class SourceMuteCoordinator(private val backend: VolumeBackend) {
 
     fun reconcilePending() {
         if (ownedMute) return
-        if (cleanupOnly) {
-            clearPendingTracked()
-            if (pendingCleanupFailed) return
-        }
-        if (!backend.hasPendingUnmute()) return
-        restoreUnmute()
+        // A persisted marker cannot distinguish our old mute from a later manual re-mute.
+        if (cleanupOnly) clearPendingTracked()
+        else if (backend.hasPendingUnmute() && !backend.isMusicMuted()) finishRestore()
+    }
+
+    fun confirmRestorePendingUnmute(): Boolean {
+        if (ownedMute || !backend.hasPendingUnmute()) return false
+        return if (cleanupOnly) clearPendingTracked() else restoreUnmute()
+    }
+
+    fun dismissPendingUnmute(): Boolean {
+        if (ownedMute || !backend.hasPendingUnmute()) return false
+        return finishRestore()
     }
 
     fun confirmRestoreLegacyPending(): Boolean {
@@ -220,16 +226,16 @@ internal class SourceMuteCoordinator(private val backend: VolumeBackend) {
         try {
             backend.unmuteMusic()
         } catch (_: SecurityException) {
-            restoreError = "Android 未允许恢复媒体音量，返回前台后将重试"
+            restoreError = "Android 未允许恢复媒体音量，请确认后重试"
             return false
         } catch (_: IllegalStateException) {
-            restoreError = "Android 17 限制后台恢复媒体音量，返回前台后将重试"
+            restoreError = "Android 17 限制后台恢复媒体音量，请在前台确认后重试"
             return false
         }
         if (!backend.isMusicMuted()) {
             return finishRestore()
         }
-        restoreError = "Android 17 限制后台恢复媒体音量，返回前台后将重试"
+        restoreError = "媒体仍处于静音状态，请确认后重试"
         return false
     }
 

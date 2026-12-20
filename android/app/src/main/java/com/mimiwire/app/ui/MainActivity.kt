@@ -247,6 +247,8 @@ class MainActivity : ComponentActivity() {
     internal fun updateAppearance(update: (UiPreferences) -> UiPreferences) = MimiWireRuntime.updateUiPreferences(this, update)
     internal fun setBackgroundGuideHidden(hidden: Boolean) =
         MimiWireRuntime.updateUiPreferences(this) { it.copy(hideBackgroundGuide = hidden) }
+    internal fun confirmRestorePendingUnmute() = MimiWireRuntime.confirmRestorePendingUnmute(this)
+    internal fun dismissPendingUnmute() = MimiWireRuntime.dismissPendingUnmute(this)
     internal fun restoreLegacyVolume() = MimiWireRuntime.confirmRestoreLegacyVolumeRecord(this)
     internal fun dismissLegacyVolume() = MimiWireRuntime.dismissLegacyVolumeRecord(this)
     internal fun sourceMute(enabled: Boolean) {

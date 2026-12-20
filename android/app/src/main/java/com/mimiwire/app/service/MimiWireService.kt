@@ -349,6 +349,18 @@ internal object MimiWireRuntime {
         state.update(coordinator::dashboard)
     }
 
+    fun confirmRestorePendingUnmute(context: Context) =
+        updatePendingMute(context, SourceMuteCoordinator::confirmRestorePendingUnmute)
+
+    fun dismissPendingUnmute(context: Context) =
+        updatePendingMute(context, SourceMuteCoordinator::dismissPendingUnmute)
+
+    private fun updatePendingMute(context: Context, action: (SourceMuteCoordinator) -> Boolean) {
+        val coordinator = MimiWireService.activeService?.muteCoordinator ?: inactiveMute(context)
+        action(coordinator)
+        state.update(coordinator::dashboard)
+    }
+
     fun confirmRestoreLegacyVolumeRecord(context: Context) {
         val service = MimiWireService.activeService
         if (service != null) {
@@ -439,6 +451,13 @@ class MimiWireService : Service() {
     @Volatile private var server: MimiWireServer? = null
     @Volatile private var playbackIsolated = false
     private val audioManager by lazy { getSystemService(AudioManager::class.java) }
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (destroyed || intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            val listener = server ?: return
+            handleNoisyOutput(state, listener.playbackEngine != null, listener.playbackEngine4 != null, ::setPlaybackMuted)
+        }
+    }
     private var audioDeviceCallbackRegistered = false
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = onRouteChanged()
@@ -454,7 +473,7 @@ class MimiWireService : Service() {
             ok
         }
     }
-    private val muteCoordinator by lazy { SourceMuteCoordinator(sourceVolumeBackend) }
+    internal val muteCoordinator by lazy { SourceMuteCoordinator(sourceVolumeBackend) }
     private var source: MediaProjectionAudioSource? = null
     private var engine: CaptureEngine? = null
     private var micEngine: CaptureEngine? = null
@@ -545,6 +564,9 @@ class MimiWireService : Service() {
             else @Suppress("DEPRECATION") registerReceiver(btStateReceiver, filter)
             btReceiverRegistered = true
         }
+        val noisyFilter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyReceiver, noisyFilter, RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") registerReceiver(noisyReceiver, noisyFilter)
         runCatching {
             audioManager.registerAudioDeviceCallback(audioDeviceCallback, main)
             audioDeviceCallbackRegistered = true
@@ -598,7 +620,7 @@ class MimiWireService : Service() {
                         beginMic(processing, synthetic = synthetic)
                     }
                 }
-                Commands.MIC_STOP -> stopMicCapture()
+                Commands.STOP_MIC -> stopMicCapture()
                 Commands.STREAM2_VOLUME -> if (BuildConfig.DEBUG && intent.hasExtra(Commands.VOLUME)) {
                     MimiWireRuntime.setStream2Volume(this, intent.getFloatExtra(Commands.VOLUME, 1f))
                 }
@@ -1419,38 +1441,14 @@ class MimiWireService : Service() {
     }
 
     private fun notification(): Notification {
-        val dashboard = state.value
-        val detail = when {
-            dashboard.flow == StreamFlow.WaitingAuth -> "等待授权"
-            dashboard.mode == CaptureMode.SyntheticTone -> "440 Hz 合成测试音共享"
-            dashboard.mode == CaptureMode.RootSubmix -> "Root 媒体音频共享"
-            dashboard.mode == CaptureMode.Media ->
-                when (dashboard.link.telemetry) {
-                    "bt_rfcomm" -> "蓝牙"
-                    "usb_adb" -> "USB · ADB"
-                    "lan_udp" -> "局域网"
-                    else -> "等待电脑连接"
-                } + " · 媒体音频共享"
-            dashboard.tone -> "440 Hz 本机测试音"
-            dashboard.micMeter != null -> "麦克风音频共享"
-            dashboard.stream4Meter != null && dashboard.stream2Meter != null -> "正在播放电脑音频并监听电脑麦克风"
-            dashboard.stream4Meter != null -> "正在监听电脑麦克风"
-            dashboard.stream2Meter != null -> "正在播放电脑音频"
-            dashboard.link.peer != null -> "已连接 ${dashboard.link.peer}"
-            else -> "等待电脑连接"
-        }
+        val ui = computeNotificationUi(state.value, muteCoordinator.isMuted)
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val builder = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_mimiwire).setContentTitle("MimiWire").setContentText(detail)
+            .setSmallIcon(R.drawable.ic_mimiwire).setContentTitle("MimiWire").setContentText(ui.contentText)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, if (muteCoordinator.isMuted) "取消静音" else "静音",
-                notificationAction(1, Commands.TOGGLE_MUTE)).build())
-            .addAction(Notification.Action.Builder(null, "停止", notificationAction(2, Commands.STOP_SERVER)).build())
-        if (dashboard.stream2Meter != null) {
-            builder.addAction(Notification.Action.Builder(null, "停止电脑播放", notificationAction(3, Commands.STREAM2_STOP)).build())
-        } else if (dashboard.stream4Meter != null) {
-            builder.addAction(Notification.Action.Builder(null, "停止电脑麦克风监听", notificationAction(4, Commands.STREAM4_STOP)).build())
+        for ((label, command) in ui.actions) {
+            builder.addAction(Notification.Action.Builder(null, label, notificationAction(command)).build())
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -1458,13 +1456,14 @@ class MimiWireService : Service() {
         return builder.build()
     }
 
-    private fun notificationAction(id: Int, action: String) = PendingIntent.getService(this, id,
+    private fun notificationAction(action: String) = PendingIntent.getService(this, 0,
         Intent(this, MimiWireService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE)
 
     override fun onDestroy() {
         destroyed = true
         activeService = null
         main.removeCallbacks(poll)
+        unregisterReceiver(noisyReceiver)
         if (btReceiverRegistered) {
             btReceiverRegistered = false
             runCatching { unregisterReceiver(btStateReceiver) }

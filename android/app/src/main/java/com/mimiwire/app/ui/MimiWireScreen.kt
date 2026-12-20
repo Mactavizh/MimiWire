@@ -77,6 +77,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+private val diagnosticText = Regex(
+    """(?:java|javax|kotlin|android)\.|(?:Exception|Error|Throwable)(?:\s|[:：]|$)|(?:^|\s)at\s|caused by:|failed:|[\r\n]""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun sanitizeUserNotice(raw: String?): String? {
+    val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return if (text.any { it in '\u4e00'..'\u9fff' } && !diagnosticText.containsMatchIn(text)) text
+        else "操作未完成，请重试"
+}
+
 private enum class Tab(val label: String, val icon: Symbol, val title: String = label) {
     HOME("首页", Symbol.HOME, "MimiWire"), CONNECTION("连接", Symbol.LINK),
     QUALITY("音质", Symbol.AUDIO), SETTINGS("设置", Symbol.SETTINGS),
@@ -133,8 +144,7 @@ internal fun MimiWireScreen(state: Dashboard, activity: MainActivity) {
     val notice = remember { mutableStateOf<String?>(null) }
     LaunchedEffect(latestMessage) {
         if (!latestMessage.isNullOrBlank()) {
-            notice.value = latestMessage.takeIf { it.firstOrNull()?.code in 0x4e00..0x9fff }
-                ?: "操作未完成，请重试"
+            notice.value = sanitizeUserNotice(latestMessage)
             MimiWireRuntime.state.update { if (it.message == latestMessage) it.copy(message = null) else it }
         }
     }

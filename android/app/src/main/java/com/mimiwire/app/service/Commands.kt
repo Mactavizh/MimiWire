@@ -18,6 +18,7 @@ internal object Commands {
     const val QR_LISTEN = "qr_listen"
     const val MIC_START = "mic_start"
     const val MIC_STOP = "mic_stop"
+    const val STOP_MIC = MIC_STOP
     const val STREAM2_STOP = "stream2_stop"
     const val STREAM4_STOP = "stream4_stop"
     const val STREAM2_VOLUME = "stream2_volume"

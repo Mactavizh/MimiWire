@@ -397,10 +397,16 @@ private fun MuteBanners(state: Dashboard, activity: MainActivity) {
         Panel(color = colors.tertiaryContainer) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Symbol.ALERT, tint = colors.onTertiaryContainer)
-                Text(if (state.sourceMuteRestorePending) "手机媒体音量待恢复" else "音量已恢复，记录待清理",
+                Text(if (state.sourceMuteRestorePending) "手机媒体仍处于静音状态" else "静音记录待清理",
                     color = colors.onTertiaryContainer, style = MaterialTheme.typography.titleSmall)
             }
-            Note("返回前台后将重试", color = colors.onTertiaryContainer)
+            state.sourceMuteHint?.let { Note(it, color = colors.onTertiaryContainer) }
+            if (state.sourceMuteRestorePending) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = activity::confirmRestorePendingUnmute) { Text("恢复媒体声音") }
+                    TextButton(onClick = activity::dismissPendingUnmute) { Text("保持静音并清除记录") }
+                }
+            }
         }
     }
 }
@@ -436,7 +442,8 @@ private fun RecordingStatus(state: Dashboard) {
         }
         WavRecordingState.SAVING -> Note("正在保存 WAV")
         WavRecordingState.SAVED -> state.stream4RecordingPath?.let {
-            Note("WAV 已保存")
+            val warning = state.wavRecording.warning
+            if (warning == null) Note("WAV 已保存") else Note(warning, color = colors.error)
             SelectionContainer { Note(it) }
         }
         WavRecordingState.FAILED -> Note("WAV 保存失败${state.stream4RecordingError?.let { "：$it" }.orEmpty()}", color = colors.error)

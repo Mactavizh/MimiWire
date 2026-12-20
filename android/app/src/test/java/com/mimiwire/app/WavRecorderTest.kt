@@ -151,7 +151,7 @@ class WavRecorderTest {
                 }
             }
             var result: WavRecordingResult? = null
-            val recorder = testRecorder(file, maxFileBytes = if (limited) 52L else 4096L) { result = it }
+            val recorder = WavRecorder(file, maxFileBytes = if (limited) 52L else 4096L) { result = it }
             recorder.use {
                 try {
                     val frame = floatArrayOf(1f, -1f)
@@ -178,7 +178,7 @@ class WavRecorderTest {
             val file = temporaryFolder.root.resolve("limit-$samples.wav")
             val done = CountDownLatch(1)
             var result: WavRecordingResult? = null
-            testRecorder(file, maxFileBytes = 53L) { result = it; done.countDown() }.use {
+            WavRecorder(file, maxFileBytes = 53L) { result = it; done.countDown() }.use {
                 it.offerPcmFloat(FloatArray(samples), samples)
                 assertTrue(done.await(5, TimeUnit.SECONDS))
             }
@@ -203,7 +203,7 @@ class WavRecorderTest {
             val secondary = IOException("cannot finalize")
             var result: WavRecordingResult? = null
             var finalized = false
-            val recorder = testRecorder(file, openOutput = {
+            val recorder = WavRecorder(file, openOutput = {
                 object : RandomAccessFile(it, "rw") {
                     override fun write(bytes: ByteArray, offset: Int, length: Int) {
                         if (failWrite) throw primary

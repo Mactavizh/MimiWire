@@ -7,6 +7,10 @@ import com.mimiwire.app.service.CaptureMode
 import com.mimiwire.app.service.Commands
 import com.mimiwire.app.service.Dashboard
 import com.mimiwire.app.service.StreamFlow
+import com.mimiwire.app.service.computeNotificationUi
+import com.mimiwire.app.service.handleNoisyOutput
+import com.mimiwire.app.ui.sanitizeUserNotice
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -52,10 +56,11 @@ class AudioSafetyTest {
             micFlow = StreamFlow.ActiveSilent, wavRecording = WavRecordingStatus(8, 500, WavRecordingState.RECORDING))
         for (active in listOf(emptyList(), listOf(2), listOf(4), listOf(2, 4))) {
             val calls = mutableListOf<Pair<Int, Boolean>>()
-            val after = handleNoisyOutput(before, 2 in active, 4 in active) { id, muted -> calls.add(id to muted) }
+            val state = MutableStateFlow(before)
+            handleNoisyOutput(state, 2 in active, 4 in active) { id, muted -> calls.add(id to muted) }
             assertEquals(active.map { it to true }, calls)
             assertEquals(before.copy(stream2Muted = 2 in active, stream4Muted = 4 in active,
-                message = if (active.isEmpty()) null else "音频输出设备已断开，已自动静音电脑回放"), after)
+                message = if (active.isEmpty()) null else "音频输出设备已断开，已自动静音电脑回放"), state.value)
         }
     }
 
