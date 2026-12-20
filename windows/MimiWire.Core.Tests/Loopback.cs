@@ -660,7 +660,7 @@ internal static partial class Program
 
     private static async Task<MockHandshake?> MockHandshakeAsync(Stream stream, UdpClient udp, ECDsa identity,
         PairingMode mode, CancellationToken ct, byte[]? qr = null, string? fingerprint = null,
-        bool expectWrongSecret = false, Task? closeAfterAuth = null)
+        bool expectWrongSecret = false, Task? closeAfterAuth = null, bool rejectPairing = false)
     {
         byte[] commit = await HandshakeClient.ReadMessageAsync(stream, 36, ct);
         Equal(36, commit.Length, "mock HS_CLIENT_COMMIT length");
@@ -680,6 +680,11 @@ internal static partial class Program
         byte[] clientNonce = reveal[1..33], clientEph = reveal[33..98], clientId = reveal[98..163];
         Bytes(commit.AsSpan(4), ProtocolCrypto.ClientCommit(mode, TransportMode.LanSplitUdp,
             clientNonce, clientEph, clientId), "mock verified commitment");
+        if (rejectPairing)
+        {
+            await HandshakeClient.WriteMessageAsync(stream, new byte[] { 4, 1 }, ct);
+            return null;
+        }
         if (mode == PairingMode.Qr)
             Equal(fingerprint, ProtocolCrypto.Fingerprint(clientId), "mock verified QR fingerprint");
 

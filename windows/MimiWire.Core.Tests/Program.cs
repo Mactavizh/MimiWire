@@ -35,6 +35,7 @@ internal static partial class Program
             CheckRndisPresets();
             await CheckRndisPairingAndTelemetryAsync();
             await CheckRndisReconnectAsync();
+            await CheckPhoneResponsesAsync();
             CheckBluetoothAddresses();
             CheckBluetoothPresets();
             await CheckBluetoothPairingAndTelemetryAsync();
