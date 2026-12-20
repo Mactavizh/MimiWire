@@ -4,8 +4,10 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MimiWire.Core.Audio;
+using MimiWire.Core.Config;
 using MimiWire.Core.Native;
 using MimiWire.Core.Protocol;
+using MimiWire.Core.Transport;
 
 internal static partial class Program
 {
@@ -22,6 +24,7 @@ internal static partial class Program
             CheckReplay(vectors, keys, frames);
             CheckStream(vectors, keys, frames);
             CheckOpus(vectors.GetProperty("opus_interop"));
+            CheckHiFiDatagrams();
             CheckRenderAllocation();
             CheckSoftClipAndGain();
             await CheckAudioSettingsAndSessionLevelsAsync();
@@ -435,6 +438,47 @@ internal static partial class Program
             Check(scores[channel] >= Math.Max(25, Int(opus, "min_snr_db")), $"Opus SNR channel {channel}: {scores[channel]:F2} dB");
         }
         Console.WriteLine($"PASS 18 native Opus packets, SNR {scores[0]:F2} dB L / {scores[1]:F2} dB R");
+    }
+
+    private static void CheckHiFiDatagrams()
+    {
+        var profile = AudioPresets.Resolve(new AudioSettings { ActivePreset = "hi_fi" }, TransportKind.LanUdp);
+        Equal(new AudioStreamConfig("opus", 20, 320, 1, "audio"), profile, "LAN hi_fi preset");
+        using var encoder = new CoreEncoder(profile.ToEncoder());
+        using var receiver = new CoreReceiver(new MwReceiverConfig(40, 20, 120, 0, 0, 1));
+        var payload = new byte[FrameCodec.Budget(FrameLink.Datagram)];
+        Equal(1200, payload.Length, "UDP payload budget");
+        const int frames = 960, packets = 25;
+        var pcm = new float[frames * 2];
+        var output = new float[pcm.Length];
+        for (int i = 0; i < packets + 2; ++i)
+        {
+            ulong now = (ulong)i * 20_000;
+            if (i < packets)
+            {
+                for (int j = 0; j < frames; ++j)
+                {
+                    double phase = 2 * Math.PI * 440 * (i * frames + j) / 48_000;
+                    pcm[2 * j] = (float)(0.4 * Math.Sin(phase));
+                    pcm[2 * j + 1] = (float)(0.4 * Math.Sin(phase + 0.4));
+                }
+                Equal(MwStatus.Ok, encoder.Encode(pcm, (ulong)i * frames, (uint)i, payload, out var header),
+                    $"hi_fi UDP encode {i}");
+                Check(header.PayloadLen > 0 && header.PayloadLen <= payload.Length, $"hi_fi UDP size {i}");
+                if (i == packets - 1) header.Flags |= 8; // EOS
+                Equal(MwStatus.Ok, receiver.Push(header, payload.AsSpan(0, header.PayloadLen), now),
+                    $"hi_fi UDP push {i}");
+            }
+            Equal(MwStatus.Ok, receiver.Process(now), $"hi_fi process {i}");
+            if (i < 2) continue;
+            Equal(MwStatus.Ok, receiver.Pull(output, (ulong)(i - 2) * frames, now), $"hi_fi pull {i}");
+            Check(output.All(float.IsFinite) && output.Average(x => x * x) > 0.01f, $"hi_fi PCM {i}");
+        }
+        var stats = receiver.GetStats();
+        Equal((ulong)packets, stats.RxPackets, "hi_fi received packets");
+        Equal(0UL, stats.RxLostPackets + stats.RxLatePackets + stats.PlcFrames + stats.Underruns +
+            stats.Overruns + stats.RedRecovered, "hi_fi clean playout");
+        Console.WriteLine($"PASS hi_fi 20 ms 320 kbps UDP: {packets} packets, 0 drops");
     }
 
     private static void CheckRenderAllocation()

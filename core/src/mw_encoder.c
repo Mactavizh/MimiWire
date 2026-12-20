@@ -130,6 +130,11 @@ static int write_opus(mw_encoder_t *enc, const float *audio, uint32_t frames,
     /* A failed encode must not advance the predictive state for an unsent packet. */
     memcpy(enc->opus_backup, enc->opus, enc->opus_size);
     int size = opus_encode_float(enc->opus, audio, (int)frames, enc->primary, MW_MAX_PAYLOAD);
+    /* Preserve a fitting primary byte for byte. Only retry for a link-sized buffer. */
+    if (size >= 1 && (uint32_t)size > cap && cap >= MW_MAX_UDP_PAYLOAD) {
+        memcpy(enc->opus, enc->opus_backup, enc->opus_size);
+        size = opus_encode_float(enc->opus, audio, (int)frames, enc->primary, (opus_int32)cap);
+    }
     if (size < 1 || (uint32_t)size > cap) {
         memcpy(enc->opus, enc->opus_backup, enc->opus_size);
         return size < 1 ? MW_CODEC_ERROR : MW_BUFFER_TOO_SMALL;
