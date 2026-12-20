@@ -1,7 +1,7 @@
 # MimiWire v1.1.0 交付与验收报告
 
 > 验收日期：2026-12-03 · 审查模型：**GPT-6.2-Astra (High)** 多轮只读深度审查最终签发 **`v1.1 verdict — GO`**  
-> 测试硬件：Windows 11 Pro `26300.9974` (x64) ⇄ Motorola edge s `XT2125-4` (Android 17 / API 37, arm64-v8a)  
+> 测试硬件：Windows 11 Pro `26300.9974` (x64) ⇄ Android test device (Android 17 / API 37, arm64-v8a)<br>
 > 范围说明：落地 [POST_PHASE5_BACKLOG.md](POST_PHASE5_BACKLOG.md) 第 1 项（双向源端静音修复）与第 2 项（双端接收端独立音量调节）；第 3 项（双端消费级 UI/UX 全面重构）保留至下一独立里程碑（v2.0）。
 
 ---
@@ -19,7 +19,7 @@
   - **UI 与退出异常隔离**：主窗口设置保存失败不逃逸 UI 线程，且 `App.ExitApplicationAsync()` 保证 `Session.DisposeAsync()` 必定执行复原扬声器。
 
 ### 1.2 Android 17 双向源端静音隔离（Stream 1 手机媒体 → 电脑）
-- **Android 17（`XT2125-4` / API 37）实机探针结论**：
+- **Android 17（`Android test device` / API 37）实机探针结论**：
   - 查明双向静音失效的两重根因：① 原逻辑在 `stream2Active` 时主动跳过静音；② Android 17 新增 **`AS.HardeningEnforcer`** 在无前台/无 WIU 时静默丢弃 `setStreamVolume`（不抛异常），且 `throw` 测试模式会抛出 `IllegalStateException`。
   - 实测确认 Android 17 启用 `streamAssistantNotAliasedToMusic: true`，`AudioAttributes.USAGE_ASSISTANT`（`STREAM_ASSISTANT(11)`）隶属 `STRATEGY_MEDIA`（完美跟随外放/耳机/蓝牙路由）且与 `STREAM_MUSIC` 音量组完全独立。
 - **核心落地（[SourceMuteCoordinator.kt](../android/app/src/main/java/com/mimiwire/app/service/SourceMuteCoordinator.kt)、[PlaybackEngine.kt](../android/app/src/main/java/com/mimiwire/app/audio/PlaybackEngine.kt)、[MimiWireServer.kt](../android/app/src/main/java/com/mimiwire/app/net/MimiWireServer.kt)、[MimiWireService.kt](../android/app/src/main/java/com/mimiwire/app/service/MimiWireService.kt)）**：
@@ -40,7 +40,7 @@
 ## 2. 验证与打包结果
 - **Windows 编译与单测**：`MimiWire.sln` Release x64 **0 警告 0 错误**；`MimiWire.Core.Tests.exe` **24/24 套件 100% PASS**（含软限幅、v1.0 配置兼容、跨进程锁、启动读盘失败保护、迁移待恢复提示与墓碑清理回归）。
 - **Android 编译与单测**：`gradlew testDebugUnitTest assembleDebug assembleRelease lintVitalRelease` **0 Kotlin 警告 / 0 错误**，全部单元测试（含 `ADJUST_MUTE`/`ADJUST_UNMUTE`、静音耳机切路由、Android 17 `HardeningEnforcer` 静默/抛异常、先静音后回放 OEM 别名、v1.0 旧记录显式确认恢复）**100% PASS**。
-- **Win11 ⇄ `XT2125-4` 真机端到端实测**：
+- **Win11 ⇄ `Android test device` 真机端到端实测**：
   - `V1_1_HW_VERIFY=PASS`（`EXIT=0`）：单向 Stream 2 扬声器静音（`MutedByMW=True`）、双向同端点自动护栏（`Conflict=True, MutedByMW=False`）、本地静音 Stream 1 自动接管（`MutedByMW=True`）、Windows `SetLocalVolume` 精确线性缩放（`100% → 0.2407`, `25% → 0.0602`, `180% → 0.4332`）；
   - `XT2125_ADJUST_MUTE_VERIFY=PASS`：Android 17 真机 `ADJUST_MUTE` 置 `STREAM_MUSIC Muted: true` 且完整保留 `speaker: 4` 与 `STREAM_ASSISTANT: 5`，停流 `ADJUST_UNMUTE` 精确复原 `Muted: false`。
 - **v1.1.0 交付产物**：

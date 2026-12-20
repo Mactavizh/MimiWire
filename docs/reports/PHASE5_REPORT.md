@@ -1,7 +1,7 @@
 # MimiWire Phase 5 (v1.0.0) 终版交付与验收报告
 
 > 验收日期：2026-12-02 · 审查模型：**GPT-6.2-Astra (High)** 3 轮只读审查最终签发 **`v1.0.0 verdict — GO`**  
-> 测试硬件：Windows 11 Pro `26300.9974` (x64, MediaTek BT) ⇄ Motorola edge s `XT2125-4` (Android 17 / API 37, arm64-v8a)
+> 测试硬件：Windows 11 Pro `26300.9974` (x64, MediaTek BT) ⇄ Android test device (Android 17 / API 37, arm64-v8a)
 
 ---
 
@@ -32,7 +32,7 @@
 |---|---|---|
 | **Windows 构建与单测** | `MimiWire.sln` Release x64 + `MimiWire.Core.Tests.exe` | **0 警告 0 错误**，全部 **21 组单测 100% PASS**（含 Stream 4 加密/热切/EOS/指标与 LAN→RNDIS 新密钥切换） |
 | **Android 单测与 Release 构建** | `gradlew testDebugUnitTest assembleDebug assembleRelease` | **0 Kotlin 警告 / 0 错误**，**27 项单测全过**，`lintVitalRelease` 通过，R8 保留 `RootSubmixDaemon.main` 与全部 16 个 `NativeCore` JNI 方法，零 `CommandReceiver` |
-| **真机四路全双工并发（Stream 1+2+3+4）** | `XT2125-4` 同时跑手机媒体 + 电脑声音 + 手机真实麦 + 电脑麦 | **`P5_4STREAM_EXIT=0`**：Stream 1 `989` 包 / Stream 3 麦 `952` 包 / Stream 2 & 4 `ActiveAudible`、**`0` 欠载、`0.20%` PLC、RTT `2.0–10.1 ms`**、四路独立 JSONL `stream1=9, stream2=9, stream3=9, stream4=9`、`0` 残留 `49160` 映射 |
+| **真机四路全双工并发（Stream 1+2+3+4）** | `Android test device` 同时跑手机媒体 + 电脑声音 + 手机真实麦 + 电脑麦 | **`P5_4STREAM_EXIT=0`**：Stream 1 `989` 包 / Stream 3 麦 `952` 包 / Stream 2 & 4 `ActiveAudible`、**`0` 欠载、`0.20%` PLC、RTT `2.0–10.1 ms`**、四路独立 JSONL `stream1=9, stream2=9, stream3=9, stream4=9`、`0` 残留 `49160` 映射 |
 | **真机 Stream 4 实时 WAV 录制校验** | 推流中 `stream4_record_start` → 4s → `stream4_record_stop` 拉取实机 WAV | `pc-mic-1796216577601.wav`（`506,924` B）：`RIFF/WAVE/fmt/data` 完整，`48000 Hz / 2 ch / 16-bit PCM`，`dataSize=506880`（`exactMatch=True`），实测 **`-12.11 dBFS`** |
 | **v1.0.0 便携包与签名 Release APK** | `scripts/package_release.ps1 -Version "1.0.0"` + 干净独立环境双烟测 | Windows 便携 ZIP **`94.71 MB`**（`V100_CLEAN_SMOKE_EXIT=0`, `V100_CLEAN_TRAY_EXIT=0`, 托管堆 `1.03 -> 0.44 MiB`）；Android 签名 Release APK **`2.84 MB`**（`apksigner verify` 与全部 3 个 `.so` `0x4000` 16 KB 对齐校验通过） |
 

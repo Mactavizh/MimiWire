@@ -174,7 +174,7 @@ On failure, discard output and retain the last valid configuration. No integer r
 - **Receiver consumer**: Exactly one real-time render thread calls pull_audio concurrently with the worker. It reads the SPSC ring and publishes its hardware frame position and time through lock-free atomics. It never runs the decoder, allocates or takes a lock. The caller needs no mutex between push and pull. Reset or replace ring/config state only while the consumer is quiescent or through a lock-free handoff acknowledged by the consumer. Stop prevents new handle access, then waits for in-flight calls off the callback thread before destruction.
 - **Stats**: Any thread with a live handle may call get_stats. Fields are independent relaxed atomic observations and may span several instants. Peak values are linear amplitudes; the telemetry adapter converts to finite dBFS for JSONL.
 
-## 3. Optional Root & ADB Shell Extensions (Moto edge s XT2125-4 & OnePlus 13T)
+## 3. Optional Root & ADB Shell Extensions (Android test device & OnePlus 13T)
 Because both user devices have Root (`su`), MimiWire cleanly layers privileged capture behind the same `IAudioSource` interface while keeping Standard Non-Root mode 100% intact:
 
 | Capture Mode | Requirement | UX & Technical Advantages | Delivery Phase |

@@ -17,7 +17,7 @@ const string usage = """
 
     Without --serial, ADB selects a connected device. Without --host, LAN and RNDIS
     select the sole discovered phone or USB tethering gateway.
-    Without --bt-addr, Bluetooth selects the sole paired XT2125-4 or the only paired device.
+    Without --bt-addr, Bluetooth selects the only paired device.
     --silent-sink consumes decoded audio without opening a Windows output endpoint.
     --auto-sas automatically accepts the Windows side of SAS pairing using an isolated test identity.
     --identity uses a custom identity store path instead of the default user store.
@@ -215,9 +215,6 @@ static double Dbfs(float peak) => peak > 0 ? Math.Max(-120, 20 * Math.Log10(peak
 static async Task<string> ChooseAdbAsync(MimiWireClientSession session, CancellationToken ct)
 {
     var devices = (await session.ListAdbDevicesAsync(ct)).Where(device => device.IsConnected).ToArray();
-    var moto = devices.Where(device => device.Model == "XT2125-4").ToArray();
-    if (moto.Length == 1)
-        return moto[0].Serial;
     return devices.Length switch
     {
         1 => devices[0].Serial,
@@ -230,9 +227,6 @@ static async Task<string> ChooseBluetoothAsync(MimiWireClientSession session, Ca
 {
     var devices = (await session.ListBluetoothDevicesAsync(ct)).Where(device => device.Authenticated)
         .DistinctBy(device => device.Address).ToArray();
-    var moto = devices.Where(device => string.Equals(device.Name, "XT2125-4", StringComparison.OrdinalIgnoreCase)).ToArray();
-    if (moto.Length == 1)
-        return moto[0].Address;
     return devices.Length switch
     {
         1 => devices[0].Address,

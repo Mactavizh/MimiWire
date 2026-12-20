@@ -1,7 +1,7 @@
 # MimiWire Phase 3 (v0.3) 日常可用版交付与验收报告
 
 > 验收日期：2026-12-01 · 审查模型：**GPT-6.2-Astra (High)** 4 轮只读审查最终签发 **`GO`**  
-> 测试硬件：Windows 11 Pro `26300.9974` (x64) ⇄ Motorola edge s `XT2125-4` (Android 17 / API 37, arm64-v8a)
+> 测试硬件：Windows 11 Pro `26300.9974` (x64) ⇄ Android test device (Android 17 / API 37, arm64-v8a)
 
 ---
 
@@ -35,8 +35,8 @@
 | **Android 单测与 Release 构建** | `gradlew testDebugUnitTest assembleDebug assembleRelease` | **0 Kotlin 警告 / 0 错误**，19 项单测全过，`lintVitalRelease` 通过，Release APK 体积 **`2.81 MB`** |
 | **发布产物与安全核验** | `scripts/package_release.ps1 -Version "0.3.0"` | Windows 便携 ZIP **`94.69 MB`**；Android Release APK `apksigner verify` 通过、零 `CommandReceiver`、全部 3 个 `.so` 验证 `PT_LOAD >= 0x4000` |
 | **干净独立环境零依赖启动** | 解压便携 ZIP 至全新目录，清空 `DOTNET_ROOT` 与开发工具 `PATH` 运行 `--smoke-exit` & `--smoke-tray-destroy` | **双双退出码 `0`**：`passed: true`, `endpointCount: 7`, `destroyedToNull: true`, `sessionAliveWhileDestroyed: true`, `recreatedLoaded: true`，托管堆 `0.95 -> 0.41 MiB` |
-| **`XT2125-4` 真机 Release 验收** | 干净安装 Release APK → 覆盖安装自身 → R8 冷启动 → `dumpsys package` 检查磁贴 | Fresh & Overwrite 安装均 `Success`，`logcat` **零崩溃/零 R8 反射异常**，`MimiWireTileService` 权限与 `versionName=0.3.0` 完整注册 |
-| **`XT2125-4` 权限撤销与断线重连** | 推流中 `pm revoke RECORD_AUDIO` 触发进程回收与 TCP 断链 | Windows 端优雅进入 `Reconnecting (1/6..4/6)` 并干净退出，**`0` 条残留 `49160` ADB 映射** |
+| **`Android test device` 真机 Release 验收** | 干净安装 Release APK → 覆盖安装自身 → R8 冷启动 → `dumpsys package` 检查磁贴 | Fresh & Overwrite 安装均 `Success`，`logcat` **零崩溃/零 R8 反射异常**，`MimiWireTileService` 权限与 `versionName=0.3.0` 完整注册 |
+| **`Android test device` 权限撤销与断线重连** | 推流中 `pm revoke RECORD_AUDIO` 触发进程回收与 TCP 断链 | Windows 端优雅进入 `Reconnecting (1/6..4/6)` 并干净退出，**`0` 条残留 `49160` ADB 映射** |
 
 ---
 

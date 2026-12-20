@@ -136,7 +136,7 @@ Both clients write line-delimited JSON logs (`*.jsonl`) during active sessions s
   }
 }
 ```
-> Note: All numeric preset defaults above are initial baselines subject to Phase 0/1 empirical calibration on Moto edge s (`XT2125-4`) & OnePlus 13T. UI MUST display **measured RTT + actual buffer latency** rather than misleading theoretical numbers.
+> Note: All numeric preset defaults above are initial baselines subject to Phase 0/1 empirical calibration on an Android test device & OnePlus 13T. UI MUST display **measured RTT + actual buffer latency** rather than misleading theoretical numbers.
 
 ## 3. Explicit Non-Goals (Scope Guardrails for All Codex Workers)
 - NO multi-phone simultaneous mixing (1 active phone session at a time).

@@ -51,7 +51,7 @@ Do NOT merge network jitter handling and hardware clock drift compensation into 
 - **Virtual Mic Privacy Invariant**: Persist selected Windows output endpoints by **MMDevice Endpoint ID** (friendly name is display-only). If a virtual cable endpoint (e.g., `CABLE Input`) disappears, enter `OutputEndpointState.EndpointMissing` (spec 04) and **NEVER silently fall back to system speakers**.
 - **Output Device Hotplug**: Register `IMMNotificationClient` to follow Windows default device changes only when user selected `"System Default"`.
 
-### Android 17 (OnePlus 13T / Moto edge s XT2125-4)
+### Android 17 (OnePlus 13T / Android test device)
 - **Standard App Capture (`MediaProjection` + `AudioPlaybackCapture`)**:
   - Single-use token lifecycle: obtain user consent → start `mediaProjection` FGS → call `registerCallback(onStop)` → create `AudioRecord` (NO dummy `VirtualDisplay`).
   - Capture usages: `USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`; call `excludeUid(myUid)` by default (and MANDATORY whenever stream 2 PC→Phone playback is active; may only be disabled for unidirectional diagnostic self-tone loopback tests when stream 2 is stopped).
