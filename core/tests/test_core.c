@@ -799,6 +799,10 @@ static bool check_candidate_guards(void)
         } else if (i >= 100 && i < 115) {
             send_pcm(rx, i - 15, 85 * MW_BLOCK, 0, 0, wire, now);
             ++late;
+        } else if (i == 122) {
+            /* Two isolated arrivals 80 ms apart are not a coalesced stream. */
+            send_pcm(rx, 107, 93 * MW_BLOCK, 0, 0, wire, now);
+            ++late;
         } else if (i == 125) {
             for (uint32_t seq = 100; seq < 120; ++seq) {
                 send_pcm(rx, seq, seq * MW_BLOCK, 0, 0, wire, now);
@@ -824,6 +828,146 @@ static bool check_candidate_guards(void)
     return valid && st.rx_late_packets == late + 1 && st.actual_buf_ms > 0;
 }
 
+static bool check_queued_restart(bool sync)
+{
+    const mw_receiver_config_t cfg = receiver_config(30);
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    CHECK(rx);
+    uint8_t wire[4 * MW_BLOCK];
+    float out[MW_BLOCK * 2];
+    pcm_tone(wire, 800);
+    unsigned good = 0;
+    for (unsigned i = 0; i < 50; ++i) {
+        uint64_t now = i * 10000u;
+        if (i == 20) {
+            send_pcm(rx, i, i * MW_BLOCK, 7, MW_FLAG_EOS, wire, now);
+            pcm_tone(wire, 1200);
+            send_pcm(rx, i + 1, (i + 1) * MW_BLOCK, 7, sync ? MW_FLAG_SYNC : 0, wire, now);
+        } else if (i != 21) {
+            send_pcm(rx, i, i * MW_BLOCK, 7, 0, wire, now);
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        if (i == 19)
+            CHECK(hears_tone(out, MW_BLOCK, 800));
+        if (i >= 23) {
+            if (sync)
+                good += hears_tone(out, MW_BLOCK, 1200);
+            else {
+                for (unsigned j = 0; j < MW_BLOCK * 2; ++j)
+                    CHECK(out[j] == 0);
+                ++good;
+            }
+        }
+    }
+    mw_receiver_stats_t st;
+    mw_receiver_get_stats(rx, &st);
+    printf("Queued EOS %s: %s %u/27\n", sync ? "+ SYNC" : "without SYNC",
+           sync ? "1200 Hz" : "silence", good);
+    mw_receiver_destroy(rx);
+    return good == 27 && st.rx_packets == 50 && !st.plc_frames && !st.overruns &&
+           (sync ? !st.rx_late_packets && !st.underruns : st.rx_late_packets == 29);
+}
+
+static bool check_coalesced_pause(mw_codec_t codec, unsigned spacing_us)
+{
+    const mw_receiver_config_t cfg = receiver_config(30);
+    const mw_encoder_config_t ec = {codec, MW_OPUS_AUDIO, 20, 160000,
+                                    codec == MW_CODEC_OPUS ? 2 : 0, 2, 0};
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    mw_encoder_t *enc = mw_encoder_create(&ec);
+    CHECK(rx && enc);
+    uint8_t wire[MW_MAX_PAYLOAD];
+    float input[OPUS_FRAMES * MW_CHANNELS], out[MW_BLOCK * 2];
+    enum { PAUSE = 40, RESUME = PAUSE + 25 };
+    unsigned good = 0, seq = 0;
+    mw_receiver_stats_t st;
+    uint64_t plc = 0;
+    for (unsigned i = 0; i < RESUME + 60; ++i) {
+        uint64_t now = i * 10000u;
+        if (i == 0 || i == RESUME) {
+            recovery_tone(input, i == 0 ? 800 : 1200);
+            memcpy(input + MW_BLOCK * MW_CHANNELS, input, sizeof(input) / 2);
+        }
+        unsigned batch = i < PAUSE && i % 2 == 0 ? 1 : 0;
+        if (i >= RESUME && (i - RESUME) % 8 == 0)
+            batch = 4;
+        for (unsigned j = 0; j < batch; ++j, ++seq) {
+            uint32_t id = seq - 25u; /* Wrap within the batch that triggers resync. */
+            mw_frame_header_t h;
+            CHECK(mw_encoder_encode(enc, input, OPUS_FRAMES, id * OPUS_FRAMES, id,
+                                    &h, wire, sizeof(wire)) == MW_OK);
+            CHECK(mw_receiver_push_packet(rx, &h, wire, h.payload_len, now + j * spacing_us) == MW_OK);
+        }
+        now += 3 * spacing_us;
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        if (i == PAUSE - 1)
+            CHECK(hears_tone(out, MW_BLOCK, 800));
+        if (i == RESUME + 12) {
+            mw_receiver_get_stats(rx, &st);
+            plc = st.plc_frames;
+        }
+        if (i >= RESUME + 12)
+            good += hears_tone(out, MW_BLOCK, 1200);
+    }
+    mw_receiver_get_stats(rx, &st);
+    printf("%s 250 ms pause, 4x20 ms every 80 ms (%u us spacing): 1200 Hz %u/48, "
+           "late=%llu, extra PLC=%llu\n", codec == MW_CODEC_OPUS ? "Opus RED2" : "PCM",
+           spacing_us, good, (unsigned long long)st.rx_late_packets, (unsigned long long)(st.plc_frames - plc));
+    mw_encoder_destroy(enc);
+    mw_receiver_destroy(rx);
+    return good == 48 && st.rx_packets == seq && st.rx_late_packets == 4 &&
+           plc && st.plc_frames == plc && !st.underruns && !st.overruns;
+}
+
+static bool check_in_batch_catchup(void)
+{
+    const mw_receiver_config_t cfg = receiver_config(30);
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    CHECK(rx);
+    uint8_t wire[4 * MW_BLOCK];
+    float out[MW_BLOCK * 2];
+    pcm_tone(wire, 800);
+    mw_receiver_stats_t st;
+    bool continuous = true;
+    for (unsigned i = 0; i <= 150; ++i) {
+        uint64_t now = i * 10000u;
+        /* 100..105 arrive 10 ms apart. At 1160 ms, 106 qualifies for
+           resync but 114 reaches the playout cursor in the very same batch. */
+        if (i == 116) {
+            mw_receiver_get_stats(rx, &st);
+            CHECK(st.plc_frames == 14 && st.rx_late_packets == 6);
+            for (unsigned seq = 106; seq <= 114; ++seq) {
+                send_pcm(rx, seq, seq * MW_BLOCK, 0, 0, wire, now);
+                mw_receiver_get_stats(rx, &st);
+                continuous &= st.actual_buf_ms > 0;
+            }
+        } else if (i >= 110 && i < 116) {
+            send_pcm(rx, i - 10, (i - 10) * MW_BLOCK, 0, 0, wire, now);
+        } else if (i < 100 || i > 116) {
+            if (i == 117) {
+                send_pcm(rx, 115, 115 * MW_BLOCK, 0, 0, wire, now);
+                send_pcm(rx, 116, 116 * MW_BLOCK, 0, 0, wire, now);
+            }
+            send_pcm(rx, i, i * MW_BLOCK, 0, 0, wire, now);
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        if (i >= 3) {
+            CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+            if ((i >= 5 && i < 100) || i >= 117)
+                continuous &= hears_tone(out, MW_BLOCK, 800);
+        }
+    }
+    mw_receiver_get_stats(rx, &st);
+    printf("Catch-up 106..114: continuous=%s, late=%llu, underruns=%llu\n",
+           continuous ? "yes" : "no", (unsigned long long)st.rx_late_packets,
+           (unsigned long long)st.underruns);
+    mw_receiver_destroy(rx);
+    return continuous && st.rx_packets == 151 && st.rx_late_packets == 14 &&
+           st.plc_frames == 14 && !st.underruns && !st.overruns;
+}
+
 static void check_recovery(void)
 {
     bool passed = true;
@@ -838,6 +982,11 @@ static void check_recovery(void)
     check_delayed_burst(true);
     passed &= check_late_guards();
     passed &= check_candidate_guards();
+    passed &= check_queued_restart(true);
+    passed &= check_queued_restart(false);
+    passed &= check_coalesced_pause(MW_CODEC_PCM16, 0);
+    passed &= check_coalesced_pause(MW_CODEC_OPUS, 100);
+    passed &= check_in_batch_catchup();
     fflush(stdout);
     CHECK(passed);
 }
