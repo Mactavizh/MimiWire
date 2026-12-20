@@ -13,8 +13,12 @@ namespace MimiWire.Core.Session;
 
 public sealed partial class MimiWireClientSession
 {
+    internal long? ActiveConnectionId => Volatile.Read(ref _activeConnection)?.Id;
+
     private sealed class Connection(MediaTransport transport, HandshakeResult handshake, TransportKind kind)
     {
+        private static long _nextId;
+        internal readonly long Id = Interlocked.Increment(ref _nextId);
         internal readonly FrameCodec Codec = handshake.Codec;
         internal readonly string Fingerprint = handshake.PeerFingerprint;
         internal readonly MediaTransport Transport = transport;

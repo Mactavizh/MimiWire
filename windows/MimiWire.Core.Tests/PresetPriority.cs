@@ -20,13 +20,19 @@ internal static partial class Program
         string log = Path.GetTempFileName();
         try
         {
-            await using var session = new MimiWireClientSession(null, log, true, null, ephemeralIdentity: true);
+            using var directory = new TestDirectory();
+            string settingsPath = Path.Combine(directory.Path, "settings.json");
+            await using var session = new MimiWireClientSession(null, log, true, null, ephemeralIdentity: true,
+                muteBackend: null, pendingMutePath: null, settingsStore: new SettingsStore(settingsPath, ephemeral: false));
             await session.SetVirtualMicEndpointAsync("test-cable");
             var saved = new AudioSettings { ActivePreset = "hi_fi" };
             var preferred = AudioPresets.Resolve(saved, TransportKind.LanUdp);
             var declared = new AudioStreamConfig("opus", 10, 128, 1, "audio", 7);
             // CLI --preset runs before Connect. Only an explicit connected action can negotiate.
             await session.ApplyAudioSettingsAsync(saved, ct);
+            await using var coordinator = new AppSettingsCoordinator(session, new ManualTimerProvider());
+            Task<AppSettingsCommitResult>? queued = null;
+            long? originalId = null;
             foreach (var mode in new[] { PairingMode.Sas, PairingMode.PairedResume })
             {
                 var connecting = session.ConnectLanAsync("127.0.0.1", port, autoAcceptSas: true, ct);
@@ -74,12 +80,26 @@ internal static partial class Program
                     Equal(saved, session.GetAudioSettings(), "peer start preserves local preference");
                 }
 
-                await OpenBoth();
+                if (mode == PairingMode.PairedResume)
+                {
+                    Check(session.ActiveConnectionId > originalId && !queued!.IsCompleted,
+                        "preset submitted on A is still queued after B connects");
+                    await Send(declared.Control("stream_start", 1));
+                    await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == declared, ct);
+                    await coordinator.FlushAsync()!.WaitAsync(ct);
+                    Check(await queued! is { Saved: true, AppliedLocally: true, Error: null },
+                        "persist A's queued preset without proposing it on B");
+                    saved = saved with { ActivePreset = "ultra_low_latency" };
+                    Equal(saved, new SettingsStore(settingsPath, ephemeral: false).Load(), "queued preset saved to disk");
+                    AssertAdopted();
+                    await Send(declared.Control("stream_start", 3));
+                    await WaitSnapshotAsync(session, s => s.PhoneMicConfig == declared, ct);
+                }
+                else await OpenBoth();
                 AssertAdopted();
                 if (mode == PairingMode.Sas)
                 {
                     // Re-selecting the same preset in the UI is an explicit action too.
-                    await using var coordinator = new AppSettingsCoordinator(session);
                     await coordinator.SubmitAsync(new(ActivePreset: saved.ActivePreset));
                     await ConfirmBoth(preferred);
                     await Send(declared.Control("config_ack", 3));
@@ -98,11 +118,13 @@ internal static partial class Program
                     await ConfirmBoth(AudioPresets.Resolve(changed, TransportKind.LanUdp));
                     await StopBoth();
                     await session.ApplyAudioSettingsAsync(saved, ct);
+                    originalId = session.ActiveConnectionId;
+                    queued = coordinator.SubmitAsync(new(ActivePreset: "ultra_low_latency"), debounce: true);
                 }
                 await session.DisconnectAsync();
             }
         }
         finally { File.Delete(log); }
-        Console.WriteLine("PASS S1/S3 sender defaults, explicit active and one-shot selections, ACK isolation and reconnect");
+        Console.WriteLine("PASS S1/S3 sender defaults, explicit active and one-shot selections, ACK isolation and queued preset across reconnect");
     }
 }

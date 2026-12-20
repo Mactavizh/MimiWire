@@ -77,6 +77,7 @@ internal static partial class Program
 
         await CheckCableVerificationAsync();
         await CheckFailedCableInstallAsync();
+        await CheckInterruptedCableInstallAsync();
         await CheckLockedCableJournalAsync();
 
         using var cancelledState = new TestDirectory();
@@ -177,11 +178,20 @@ internal static partial class Program
 
     private static async Task CheckCableVerificationAsync()
     {
-        Check(VirtualCableManager.IsVbAudioPublisher(new("CN=BUREL VINCENT Entrepreneur individuel, C=FR")) &&
-            VirtualCableManager.IsVbAudioPublisher(new("CN=VB-Audio Software")) &&
-            !VirtualCableManager.IsVbAudioPublisher(new("CN=Other VB-Audio Software, OU=VB-Audio")) &&
-            !VirtualCableManager.IsVbAudioPublisher(new("CN=Microsoft Corporation")),
-            "match the exact authenticated publisher, not a substring or unrelated subject field");
+        foreach (string entity in new[] { "BUREL VINCENT Entrepreneur individuel", "VB-Audio Software" })
+            Check(VirtualCableManager.IsVbAudioPublisher(new($"CN={entity}, O={entity}, C=FR")),
+                $"accept the authenticated French publisher {entity}");
+        const string valid = "CN=VB-Audio Software, O=VB-Audio Software, C=FR";
+        foreach (string subject in new[]
+        {
+            "CN=VB-Audio", "CN=VB-Audio, O=Other Corp, C=US", "CN=VB-Audio, O=VB-Audio, C=FR",
+            "CN=VB-Audio Software, C=FR", "CN=VB-Audio Software, O=VB-Audio Software",
+            "CN=VB-Audio Software, O=VB-Audio Software, C=US", "O=VB-Audio Software, C=FR",
+            "CN=VB-Audio Software, O=BUREL VINCENT Entrepreneur individuel, C=FR",
+            "CN=Other VB-Audio Software, OU=VB-Audio", "CN=Microsoft Corporation",
+            valid + ", CN=Other", valid + ", O=Other", valid + ", C=US", valid + ", OU=Test + O=Other"
+        })
+            Check(!VirtualCableManager.IsVbAudioPublisher(new(subject)), $"reject ambiguous or incomplete subject {subject}");
 
         foreach (bool? trusted in new bool?[] { null, false, true })
         {
@@ -269,11 +279,53 @@ internal static partial class Program
             "recover without cable endpoints, preserve manual choices and clear the record");
     }
 
+    private static async Task CheckInterruptedCableInstallAsync()
+    {
+        using var state = new TestDirectory();
+        string path = Path.Combine(state.Path, "pending_vb_cable.json");
+        var defaults = new RestartCableDefaults();
+        async Task Recover()
+        {
+            var devices = new RestartCableDefaults();
+            devices.Current[(0, 0)] = null;
+            var restarted = new VirtualCableManager(devices, path);
+            var pending = restarted.LoadPendingChange()!;
+            Check(pending is { InstallerConfirmed: false, RestoreDefaultsOnly: true, AutoSelectCableMic: false,
+                RequiresReboot: false }, "unconfirmed installer can only restore defaults");
+            int? result = await restarted.TryCompletePendingChangeAsync(pending, true, true,
+                () => throw new InvalidOperationException("unconfirmed setup must never select CABLE Input"));
+            Check(result == 0 && devices.Restored.SequenceEqual(["speakers"]) && !File.Exists(path),
+                "recover the original default even when cable endpoints exist");
+        }
+
+        File.WriteAllText(path, $$"""{"Install":true,"Defaults":{{JsonSerializer.Serialize(defaults.Snapshot)}},"AutoSelectCableMic":true}""");
+        await Recover();
+        File.WriteAllText(path, JsonSerializer.Serialize(new PendingVirtualCableChange(true, defaults.Snapshot,
+            RequiresReboot: true, InstallerBootSessionId: "old-boot")));
+        await Recover();
+
+        string livePath = Path.Combine(state.Path, "live.json");
+        var manager = new VirtualCableManager(defaults, livePath);
+        await manager.RunInstallerAndRestoreAsync(true, () =>
+        {
+            File.Copy(livePath, path); // Snapshot exactly what survives a crash during setup.
+            Check(JsonSerializer.Deserialize<PendingVirtualCableChange>(File.ReadAllText(path)) is
+                { RestoreDefaultsOnly: true, AutoSelectCableMic: false, InstallerConfirmed: false },
+                "pre-launch journal is restore-only on disk");
+            return Task.FromResult(0);
+        }, _ => { });
+        Check(manager.LoadPendingChange() is { InstallerConfirmed: true, RestoreDefaultsOnly: false, AutoSelectCableMic: true },
+            "only successful exit enables auto-selection");
+        await Recover();
+    }
+
     private static async Task CheckLockedCableJournalAsync()
     {
         using var state = new TestDirectory();
-        string path = Path.Combine(state.Path, "pending.json");
-        var manager = new VirtualCableManager(new RestartCableDefaults(), path);
+        string path = Path.Combine(state.Path, "pending_vb_cable.json");
+        var devices = new RestartCableDefaults();
+        var manager = new VirtualCableManager(devices, path);
+        static Task NoSelection() => throw new InvalidOperationException("cleanup must never replay S3");
         FileStream? locked = null;
         try
         {
@@ -282,12 +334,55 @@ internal static partial class Program
                 locked = File.OpenRead(path);
                 return Task.FromResult(29);
             }, _ => { });
-            Check(result is { ExitCode: 29, Cancelled: false, UnrestoredDefaults: 0, PendingChange: null } &&
-                File.Exists(path), "a locked journal cannot mask the installer failure");
-            Check(manager.LoadPendingChange() is { RestoreDefaultsOnly: true, AutoSelectCableMic: false },
-                "an undeletable journal from failed setup must not trigger S3 on restart");
+            Check(result is { ExitCode: 29, Cancelled: false, UnrestoredDefaults: 0,
+                PendingChange: { Completed: true, RestoreDefaultsOnly: true, AutoSelectCableMic: false } } &&
+                File.Exists(path), "preserve installer failure and retry only cleanup while locked");
         }
         finally { locked?.Dispose(); }
+        Check(new VirtualCableManager(devices, path).LoadPendingChange() is null && !File.Exists(path),
+            "relaunch retires the locked failed-install journal without restoring again");
+
+        foreach (var share in new[] { FileShare.ReadWrite, FileShare.Read })
+        {
+            manager = new VirtualCableManager(devices, path);
+            var result = await manager.RunInstallerAndRestoreAsync(true, () => Task.FromResult(0), _ => { });
+            Check(result is { ExitCode: 0, PendingChange: { InstallerConfirmed: true, AutoSelectCableMic: true } },
+                "successful installer arms one S3 selection");
+            var pending = result.PendingChange!;
+            int selections = 0;
+            int restores = devices.RestoreCalls;
+            using (File.Open(path, FileMode.Open, FileAccess.Read, share))
+            {
+                int? completed = await manager.TryCompletePendingChangeAsync(pending, true, true, () =>
+                {
+                    selections++;
+                    return Task.CompletedTask;
+                });
+                Check(File.Exists(path) && selections == 1 && devices.RestoreCalls == restores + 1,
+                    "perform recovery once even when the journal cannot be deleted");
+                var restarted = new VirtualCableManager(devices, path);
+                if (share == FileShare.ReadWrite)
+                {
+                    Check(completed == 0 && JsonSerializer.Deserialize<PendingVirtualCableChange>(File.ReadAllBytes(path))
+                        is { Completed: true, AutoSelectCableMic: false } && restarted.LoadPendingChange() is null,
+                        "write a durable completion flag when only delete sharing is denied");
+                }
+                else
+                {
+                    Check(completed is null && manager.LoadPendingChange() is { Completed: true, AutoSelectCableMic: false }
+                        && restarted.LoadPendingChange() is { Completed: true, RestoreDefaultsOnly: true },
+                        "a fully locked journal retains cleanup work across restarts");
+                    Check(await manager.TryCompletePendingChangeAsync(pending, true, true, NoSelection) is null,
+                        "a repeated observation cannot replay the original pending action");
+                }
+            }
+            if (share == FileShare.Read)
+                Check(await manager.TryCompletePendingChangeAsync(manager.LoadPendingChange()!, false, false, NoSelection) == 0,
+                    "unlock allows cleanup without requiring cable endpoints");
+            Check(new VirtualCableManager(devices, path).LoadPendingChange() is null &&
+                !Directory.EnumerateFileSystemEntries(state.Path).Any() && devices.RestoreCalls == restores + 1 && selections == 1,
+                "relaunch never repeats restored defaults or auto-selection and retires completion markers");
+        }
     }
 
     private sealed class RestartCableDefaults : IDefaultAudioDeviceRestorer
@@ -296,19 +391,23 @@ internal static partial class Program
             [new(0, 0, "speakers"), new(0, 1, "headphones"), new(1, 0, "mic"), new(1, 1, "headset mic")];
         internal Dictionary<(int, int), DefaultAudioEndpoint?> Current { get; }
         internal List<string> Restored { get; } = [];
+        internal int RestoreCalls { get; private set; }
 
         internal RestartCableDefaults() => Current = Snapshot.ToDictionary(endpoint => (endpoint.Flow, endpoint.Role),
             endpoint => (DefaultAudioEndpoint?)endpoint);
 
         public IReadOnlyList<DefaultAudioEndpoint> CaptureDefaults() => Snapshot;
 
-        public int RestoreDefaults(IReadOnlyList<DefaultAudioEndpoint> snapshot, bool uninstalling) =>
-            DefaultAudioDeviceRestorer.RestoreDefaults(snapshot, uninstalling,
+        public int RestoreDefaults(IReadOnlyList<DefaultAudioEndpoint> snapshot, bool uninstalling)
+        {
+            RestoreCalls++;
+            return DefaultAudioDeviceRestorer.RestoreDefaults(snapshot, uninstalling,
                 (flow, role) => Current[(flow, role)], _ => true, endpoint =>
                 {
                     Current[(endpoint.Flow, endpoint.Role)] = endpoint;
                     Restored.Add(endpoint.Id);
                 });
+        }
     }
 
     private static ZipArchive MakeArchive((string Name, int Attributes)[] entries)

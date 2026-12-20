@@ -454,18 +454,38 @@ class MimiWireService : Service() {
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (destroyed || intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
-            val listener = server ?: return
-            handleNoisyOutput(state, listener.playbackEngine != null, listener.playbackEngine4 != null, ::setPlaybackMuted)
+            muteDisconnectedOutput()
         }
     }
     private var audioDeviceCallbackRegistered = false
     private val audioDeviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = onRouteChanged()
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = onRouteChanged()
-        private fun onRouteChanged() {
-            if (!destroyed) reconcilePendingVolume()
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) =
+            onRouteChanged(addedDevices, removed = false)
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) =
+            onRouteChanged(removedDevices, removed = true)
+
+        private fun onRouteChanged(devices: Array<out AudioDeviceInfo>?, removed: Boolean) {
+            if (destroyed) return
+            // Isolated playback can lose its route without a noisy broadcast.
+            if (devices?.any { isRemovedListeningOutput(removed, it.isSink, it.type) } == true)
+                muteDisconnectedOutput()
+            reconcilePendingVolume()
         }
     }
+
+    private fun muteDisconnectedOutput() {
+        val listener = server ?: return
+        handleNoisyOutput(state, listener.playbackEngine != null, listener.playbackEngine4 != null, ::setPlaybackMuted)
+    }
+
+    private fun ensureAudioDeviceCallback() {
+        if (audioDeviceCallbackRegistered || destroyed) return
+        runCatching {
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, main)
+            audioDeviceCallbackRegistered = true
+        }
+    }
+
     private val sourceVolumeBackend by lazy {
         MimiWireRuntime.volumeBackend(this) { isolated ->
             val ok = server?.setPlaybackIsolation(isolated) ?: true
@@ -567,10 +587,7 @@ class MimiWireService : Service() {
         val noisyFilter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyReceiver, noisyFilter, RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(noisyReceiver, noisyFilter)
-        runCatching {
-            audioManager.registerAudioDeviceCallback(audioDeviceCallback, main)
-            audioDeviceCallbackRegistered = true
-        }
+        ensureAudioDeviceCallback()
         getExternalFilesDir(Environment.DIRECTORY_MUSIC)?.let { musicDir ->
             val recDir = File(musicDir, "MimiWire")
             thread(name = "mw-wav-recover", isDaemon = true) {
@@ -1260,6 +1277,7 @@ class MimiWireService : Service() {
             if (owner !== monitor || !recorder.isRecording) stopStream4Recording()
         }
         val active = playback != null || monitor != null
+        if (active) ensureAudioDeviceCallback()
         val activeChanged = active != playbackWasActive
         if (activeChanged) {
             playbackWasActive = active

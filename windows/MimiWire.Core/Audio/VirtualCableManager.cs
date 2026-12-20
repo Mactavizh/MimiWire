@@ -17,7 +17,9 @@ internal sealed record PendingVirtualCableChange(
     bool RequiresReboot = false,
     string? InstallerBootSessionId = null,
     bool AutoSelectCableMic = true,
-    bool RestoreDefaultsOnly = false);
+    bool RestoreDefaultsOnly = false,
+    bool InstallerConfirmed = false,
+    bool Completed = false);
 internal readonly record struct VirtualCableResult(int ExitCode, bool Cancelled, int UnrestoredDefaults,
     PendingVirtualCableChange? PendingChange);
 
@@ -36,6 +38,8 @@ internal sealed class VirtualCableManager(
     private readonly string _pendingPath = pendingPath ?? Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "pending_vb_cable.json");
     private readonly Func<string?> _bootSessionId = bootSessionId ?? DefaultBootSessionId;
+    private string CompletionMarker => _pendingPath + ".completed";
+    private PendingVirtualCableChange? _cleanupOnly;
 
     [DllImport("ntdll.dll")]
     private static extern int NtQuerySystemInformation(int infoClass, byte[] buffer, int length, out int returnLength);
@@ -85,16 +89,19 @@ internal sealed class VirtualCableManager(
 
     internal static bool IsVbAudioPublisher(X500DistinguishedName subject)
     {
+        const string cn = "2.5.4.3", organization = "2.5.4.10", country = "2.5.4.6";
+        var fields = new Dictionary<string, string>();
         foreach (var attribute in subject.EnumerateRelativeDistinguishedNames())
         {
-            if (attribute.HasMultipleElements || attribute.GetSingleElementType().Value != "2.5.4.3") continue;
-            string? cn = attribute.GetSingleElementValue();
-            // VB-Audio signs driver packages under its registered business name.
-            return string.Equals(cn, "BUREL VINCENT Entrepreneur individuel", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cn, "VB-Audio Software", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cn, "VB-Audio", StringComparison.OrdinalIgnoreCase);
+            if (attribute.HasMultipleElements) return false;
+            string? oid = attribute.GetSingleElementType().Value;
+            if (oid is not (cn or organization or country)) continue;
+            if (attribute.GetSingleElementValue() is not { } value || !fields.TryAdd(oid, value)) return false;
         }
-        return false;
+        return fields.GetValueOrDefault(country) == "FR" && fields.TryGetValue(cn, out string? name) &&
+            name.Equals(fields.GetValueOrDefault(organization), StringComparison.OrdinalIgnoreCase) &&
+            (name.Equals("BUREL VINCENT Entrepreneur individuel", StringComparison.OrdinalIgnoreCase) ||
+             name.Equals("VB-Audio Software", StringComparison.OrdinalIgnoreCase));
     }
 
     private static unsafe bool VerifySetup(string path)
@@ -177,7 +184,14 @@ internal sealed class VirtualCableManager(
     {
         // Until success is confirmed, even an undeletable journal may only restore defaults.
         var pending = new PendingVirtualCableChange(install, defaults.CaptureDefaults(),
-            AutoSelectCableMic: false, RestoreDefaultsOnly: true);
+            AutoSelectCableMic: false, RestoreDefaultsOnly: true, InstallerConfirmed: false);
+        // Never discard the restart guard while a previous journal is still locked.
+        if (File.Exists(CompletionMarker))
+        {
+            File.Delete(_pendingPath);
+            File.Delete(CompletionMarker);
+        }
+        _cleanupOnly = null;
         SavePendingChange(pending);
         bool cancelled = false;
         int exitCode = -1, unrestored = 0;
@@ -191,6 +205,7 @@ internal sealed class VirtualCableManager(
                 pending = pending with
                 {
                     RestoreDefaultsOnly = false,
+                    InstallerConfirmed = true,
                     AutoSelectCableMic = install && autoSelectCableMic,
                     RequiresReboot = reboot,
                     InstallerBootSessionId = reboot ? _bootSessionId() : null
@@ -206,17 +221,33 @@ internal sealed class VirtualCableManager(
                 report(VirtualCableProgress.RestoringDefaults);
                 unrestored = RestoreDefaults(pending);
             }
-            if (pending.RestoreDefaultsOnly && unrestored == 0) DeletePendingChange();
+            if (pending.RestoreDefaultsOnly && unrestored == 0) FinishRecovery(pending);
         }
-        return new(exitCode, cancelled, unrestored, pending.RestoreDefaultsOnly && unrestored == 0 ? null : pending);
+        return new(exitCode, cancelled, unrestored, pending.RestoreDefaultsOnly && unrestored == 0 ? _cleanupOnly : pending);
     }
 
     internal PendingVirtualCableChange? LoadPendingChange()
     {
+        if (_cleanupOnly is not null) return _cleanupOnly;
         try
         {
-            using var file = File.OpenRead(_pendingPath);
-            return JsonSerializer.Deserialize<PendingVirtualCableChange>(file);
+            var pending = JsonSerializer.Deserialize<PendingVirtualCableChange>(File.ReadAllBytes(_pendingPath));
+            if (pending is null) return null;
+            if (pending.Completed)
+            {
+                DeletePendingChange();
+                return null;
+            }
+            if (File.Exists(CompletionMarker))
+            {
+                FinishRecovery(pending);
+                return _cleanupOnly;
+            }
+            return pending.InstallerConfirmed ? pending : pending with
+            {
+                RestoreDefaultsOnly = true, AutoSelectCableMic = false,
+                RequiresReboot = false, InstallerBootSessionId = null
+            };
         }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
@@ -233,6 +264,8 @@ internal sealed class VirtualCableManager(
     internal async Task<int?> TryCompletePendingChangeAsync(PendingVirtualCableChange pending,
         bool renderPresent, bool capturePresent, Func<Task> reconcileMicSelection)
     {
+        if (_cleanupOnly is not null || pending.Completed)
+            return FinishRecovery(_cleanupOnly ?? pending) ? 0 : null;
         if (!pending.RestoreDefaultsOnly && (renderPresent != pending.Install || capturePresent != pending.Install))
             return null;
         if (!pending.RestoreDefaultsOnly && pending.RequiresReboot)
@@ -254,7 +287,7 @@ internal sealed class VirtualCableManager(
 
         int unrestored = await Task.Run(() => RestoreDefaults(pending));
         if (!pending.RestoreDefaultsOnly) await reconcileMicSelection();
-        if (unrestored == 0) DeletePendingChange();
+        if (unrestored == 0 && !FinishRecovery(pending)) return null;
         return unrestored;
     }
 
@@ -282,13 +315,41 @@ internal sealed class VirtualCableManager(
         finally { TryCleanup(() => File.Delete(temp)); }
     }
 
-    private void DeletePendingChange() => TryCleanup(() => File.Delete(_pendingPath));
-
-    private static void TryCleanup(Action cleanup)
+    private bool DeletePendingChange()
     {
-        try { cleanup(); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        if (!TryCleanup(() => File.Delete(_pendingPath))) return false;
+        TryCleanup(() => File.Delete(CompletionMarker));
+        return true;
+    }
+
+    private bool FinishRecovery(PendingVirtualCableChange pending)
+    {
+        var completed = pending with { Completed = true, RestoreDefaultsOnly = true, AutoSelectCableMic = false };
+        // Atomic replacement also needs delete sharing. A reader may still permit an in-place write.
+        if (DeletePendingChange() || TryCleanup(() =>
+        {
+            using var file = new FileStream(_pendingPath, FileMode.Open, FileAccess.Write, FileShare.Read);
+            file.Write(JsonSerializer.SerializeToUtf8Bytes(completed));
+            file.SetLength(file.Position);
+            file.Flush(flushToDisk: true);
+        }))
+        {
+            _cleanupOnly = null;
+            return true;
+        }
+
+        // Read-only sharing prevents both operations. Retain cleanup work and protect restarts too.
+        _cleanupOnly = completed;
+        if (!File.Exists(CompletionMarker))
+            TryCleanup(() => File.Open(CompletionMarker, FileMode.CreateNew, FileAccess.Write).Dispose());
+        return false;
+    }
+
+    private static bool TryCleanup(Action cleanup)
+    {
+        try { cleanup(); return true; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     private static async Task<string> DownloadSetupAsync(string root)

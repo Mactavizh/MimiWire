@@ -54,10 +54,11 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
         bool ephemeralIdentity, IEndpointMuteBackend? muteBackend, string? pendingMutePath,
         Func<string, VirtualMicEndpointState>? silentMicEndpointState = null,
         Func<CoreReceiver, MwReceiverConfig, MwStatus>? updateProfileReceiver = null, TimeProvider? setupTimeProvider = null,
-        int[]? retryDelaysMs = null)
+        int[]? retryDelaysMs = null, SettingsStore? settingsStore = null)
     {
         _identity = new IdentityStore(ephemeralIdentity ? null : identityPath, ephemeral: ephemeralIdentity);
-        _settingsStore = new SettingsStore(settingsPath, ephemeral: ephemeralIdentity || (settingsPath is null && identityPath is not null));
+        _settingsStore = settingsStore ?? new SettingsStore(settingsPath,
+            ephemeral: ephemeralIdentity || (settingsPath is null && identityPath is not null));
         _updateProfileReceiver = updateProfileReceiver ?? ((receiver, config) => receiver.UpdateConfig(config));
         _setupTimeProvider = setupTimeProvider ?? TimeProvider.System;
         _retryDelaysMs = retryDelaysMs ?? [500, 1000, 2000, 4000, 5000, 5000];

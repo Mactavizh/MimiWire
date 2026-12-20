@@ -1,5 +1,6 @@
 package com.mimiwire.app.service
 
+import android.media.AudioDeviceInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -43,6 +44,15 @@ internal fun computeNotificationUi(dashboard: Dashboard, speakerMuted: Boolean):
     }
     return NotificationUi(detail, actions)
 }
+
+internal fun isRemovedListeningOutput(removed: Boolean, isSink: Boolean, type: Int): Boolean =
+    removed && isSink && when (type) {
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID -> true
+        else -> false
+    }
 
 internal fun handleNoisyOutput(
     state: MutableStateFlow<Dashboard>,

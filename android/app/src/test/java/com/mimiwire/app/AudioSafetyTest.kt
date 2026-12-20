@@ -1,5 +1,6 @@
 package com.mimiwire.app
 
+import android.media.AudioDeviceInfo
 import com.mimiwire.app.audio.CaptureMeter
 import com.mimiwire.app.audio.WavRecordingState
 import com.mimiwire.app.audio.WavRecordingStatus
@@ -9,6 +10,7 @@ import com.mimiwire.app.service.Dashboard
 import com.mimiwire.app.service.StreamFlow
 import com.mimiwire.app.service.computeNotificationUi
 import com.mimiwire.app.service.handleNoisyOutput
+import com.mimiwire.app.service.isRemovedListeningOutput
 import com.mimiwire.app.ui.sanitizeUserNotice
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
@@ -62,6 +64,32 @@ class AudioSafetyTest {
             assertEquals(before.copy(stream2Muted = 2 in active, stream4Muted = 4 in active,
                 message = if (active.isEmpty()) null else "音频输出设备已断开，已自动静音电脑回放"), state.value)
         }
+    }
+
+    @Test fun onlyExternalSinkRemovalMutesMonitorsAndKeepsWavRecording() {
+        val recording = WavRecordingStatus(9, 600, WavRecordingState.RECORDING)
+        fun checkRoute(type: Int, removed: Boolean, sink: Boolean, shouldMute: Boolean) {
+            val before = Dashboard(wavRecording = recording)
+            val state = MutableStateFlow(before)
+            val muted = mutableListOf<Int>()
+            if (isRemovedListeningOutput(removed, sink, type)) {
+                handleNoisyOutput(state, true, true) { id, mute -> assertTrue(mute); muted.add(id) }
+            }
+            assertEquals(if (shouldMute) listOf(2, 4) else emptyList(), muted)
+            assertEquals(shouldMute, state.value.stream2Muted)
+            assertEquals(shouldMute, state.value.stream4Muted)
+            assertEquals(recording, state.value.wavRecording)
+            if (!shouldMute) assertEquals(before, state.value)
+        }
+        for (type in listOf(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID)) {
+            checkRoute(type, removed = true, sink = true, shouldMute = true)
+            checkRoute(type, removed = false, sink = true, shouldMute = false)
+            checkRoute(type, removed = true, sink = false, shouldMute = false)
+        }
+        checkRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, removed = true, sink = true, shouldMute = false)
+        checkRoute(AudioDeviceInfo.TYPE_BUILTIN_MIC, removed = true, sink = false, shouldMute = false)
     }
 
     @Test fun noticesPreserveChineseWithTechnicalPrefixes() {

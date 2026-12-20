@@ -63,16 +63,26 @@ public sealed partial class MimiWireClientSession
 
     public async Task ApplyAudioSettingsAsync(AudioSettings settings, CancellationToken ct = default)
     {
-        var result = await ApplySettingsCoreAsync(settings, reapplyProfile: true, ct).ConfigureAwait(false);
+        var result = await ApplySettingsCoreAsync(settings, reapplyProfile: true, ActiveConnectionId, ct).ConfigureAwait(false);
         if (result.Error is { } error)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
     }
 
     public Task<AudioSettingsApplyResult> ApplyAudioSettingsWithResultAsync(AudioSettings settings,
-        CancellationToken ct = default) => ApplySettingsCoreAsync(settings, reapplyProfile: false, ct);
+        CancellationToken ct = default)
+    {
+        lock (_sync)
+        {
+            bool changed = ProfileChanged(_audioSettings, settings) || _profileApplyPending;
+            return ApplySettingsCoreAsync(settings, changed, _activeConnection?.Id, ct);
+        }
+    }
+
+    private static bool ProfileChanged(AudioSettings previous, AudioSettings settings) =>
+        previous.ActivePreset != settings.ActivePreset || settings.ActivePreset == "custom" && settings.Custom != previous.Custom;
 
     internal Task<AudioSettingsApplyResult> ApplySettingsCoreAsync(AudioSettings settings, bool reapplyProfile,
-        CancellationToken ct) => Task.Run(async () =>
+        long? expectedConnectionId, CancellationToken ct) => Task.Run(async () =>
     {
         bool saved = false;
         try
@@ -86,13 +96,13 @@ public sealed partial class MimiWireClientSession
                 var connection = _activeConnection;
                 var kind = connection?.Kind ?? TransportKind.LanUdp;
                 var config = AudioPresets.ResolveForTransport(settings, kind);
-                bool audioChanged = reapplyProfile || _profileApplyPending || previous.ActivePreset != settings.ActivePreset ||
-                    settings.ActivePreset == "custom" && settings.Custom != previous.Custom;
+                bool applyLive = reapplyProfile && expectedConnectionId is not null && connection?.Id == expectedConnectionId;
+                bool audioChanged = applyLive || connection is null &&
+                    (reapplyProfile || _profileApplyPending || ProfileChanged(previous, settings));
                 _settingsStore.Save(settings);
                 saved = true;
                 _audioSettings = settings;
                 _settingsDirty = false;
-                _profileApplyPending = audioChanged;
                 bool localVolumeChanged = settings.PhoneMediaVolume != previous.PhoneMediaVolume;
                 bool micVolumeChanged = settings.PhoneMicVolume != previous.PhoneMicVolume;
                 if (localVolumeChanged)
@@ -110,6 +120,7 @@ public sealed partial class MimiWireClientSession
                 reconciliation = ReconcilePcSpeakerMute();
                 if (audioChanged)
                 {
+                    _profileApplyPending = true;
                     var receiver = AudioPresets.Receiver(settings, connection?.Kind);
                     if (_updateProfileReceiver(_receiver, receiver) != MwStatus.Ok ||
                         _updateProfileReceiver(_micReceiver, receiver) != MwStatus.Ok)
@@ -118,7 +129,7 @@ public sealed partial class MimiWireClientSession
                         _pcMicSender is { Config: not null } pcMic && !ConfigurePcAudio(pcMic, config))
                         throw new InvalidOperationException("A local audio sender rejected the profile.");
                     _profileApplyPending = false;
-                    if (connection is not null)
+                    if (applyLive && connection is not null)
                     {
                         QueuePresetProposal(connection, mic: false, config);
                         QueuePresetProposal(connection, mic: true, config);

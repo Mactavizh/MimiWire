@@ -9,6 +9,7 @@ public partial class App
     private readonly VirtualCableManager virtualCableManager = new(new DefaultAudioDeviceRestorer());
     private readonly SemaphoreSlim virtualCableRecovery = new(1);
     private PendingVirtualCableChange? pendingVirtualCableChange;
+    private Task? cableCleanupRetry;
     private bool manualMicSelectedDuringInstall;
     private Task pendingManualMicPersist = Task.CompletedTask;
     private string? cableRecoveryNotice;
@@ -68,6 +69,11 @@ public partial class App
 
                 if (result.UnrestoredDefaults > 0)
                     cableRecoveryNotice = "部分原默认音频设备未能恢复，请检查 Windows 声音设置。";
+                if (result.PendingChange is { Completed: true } cleanup)
+                {
+                    pendingVirtualCableChange = cleanup;
+                    ScheduleCableCleanupRetry();
+                }
                 if (result.Cancelled)
                     VirtualCableNotice = "已取消管理员授权";
                 else if (result.PendingChange is null or { RestoreDefaultsOnly: true })
@@ -135,6 +141,20 @@ public partial class App
         return VirtualCableNotice is null ? cableRecoveryNotice : $"{VirtualCableNotice} {cableRecoveryNotice}";
     }
 
+    private void ScheduleCableCleanupRetry()
+    {
+        if (cableCleanupRetry is not { IsCompleted: false }) cableCleanupRetry = RetryAsync();
+
+        async Task RetryAsync()
+        {
+            while (!exiting && pendingVirtualCableChange is { Completed: true })
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5));
+                if (pendingVirtualCableChange is { Completed: true }) await ObserveVirtualCablesAsync();
+            }
+        }
+    }
+
     private async Task ObserveVirtualCablesAsync()
     {
         if (exiting || pendingVirtualCableChange is null) return;
@@ -167,6 +187,7 @@ public partial class App
             if (unrestored is null)
             {
                 pendingVirtualCableChange = virtualCableManager.LoadPendingChange() ?? pendingVirtualCableChange;
+                if (pendingVirtualCableChange is { Completed: true }) ScheduleCableCleanupRetry();
                 return;
             }
             if (unrestored == 0) pendingVirtualCableChange = null;
