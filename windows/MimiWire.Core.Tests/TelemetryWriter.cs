@@ -59,7 +59,7 @@ internal static partial class Program
                 "successful record survives a later write fault");
 
             await CheckTelemetryBackpressureAsync(path);
-            await CheckTelemetryShutdownAsync(path);
+            await Task.WhenAll(CheckTelemetryShutdownAsync(path), CheckAbortedStartupAsync(dir));
             CheckTelemetryRotation(path);
             CheckMetricsDrain(Path.Combine(dir, "metrics.jsonl"));
         }
@@ -99,6 +99,25 @@ internal static partial class Program
         Check(details.SequenceEqual(["first", "second", "third"]), "accepted events drain in submission order");
     }
 
+    private static async Task CheckAbortedStartupAsync(string dir)
+    {
+        string parent = Path.Combine(dir, "late");
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool opened = false;
+        var writer = new JsonlTelemetryWriter(Path.Combine(parent, "events.jsonl"),
+            openStream: path => { opened = true; return File.Create(path); }, consumerStart: start.Task);
+        try
+        {
+            Emit(writer, "never consumed");
+            await writer.DisposeAsync();
+            Equal(1L, writer.DroppedCount, "aborted startup counts queued records immediately");
+        }
+        finally { start.SetResult(); }
+        await writer.Completion.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(!opened && !Directory.Exists(parent), "aborted consumer creates neither directory nor file");
+        Equal(1L, writer.DroppedCount, "late consumer does not recount the backlog");
+    }
+
     private static async Task CheckTelemetryShutdownAsync(string path)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -118,10 +137,18 @@ internal static partial class Program
         {
             Emit(writer, "blocked");
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Emit(writer, "backlog 1");
+            Emit(writer, "backlog 2");
             await Task.Run(writer.Dispose).WaitAsync(TimeSpan.FromSeconds(2));
-            await closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Equal(2L, writer.DroppedCount, "timeout immediately accounts for the unread backlog");
+            Check(!closing.Task.IsCompleted, "timeout does not close a stream during a write");
         }
         finally { release.SetResult(); }
+        await writer.Completion.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(closing.Task.IsCompleted, "consumer closes the stream when the write returns");
+        Equal(2L, writer.DroppedCount, "in-flight write completes without double-counting dropped items");
+        Equal("blocked", JsonSerializer.Deserialize<JsonElement>(stream.ToArray()).GetProperty("detail").GetString(),
+            "only the in-flight record is written");
     }
 
     private static void CheckMetricsDrain(string path)

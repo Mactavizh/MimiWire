@@ -227,44 +227,41 @@ public sealed partial class MimiWireClientSession
         }
         finally
         {
-            Task stopSenders, reconciliation;
+            // Every exit already has a connection error or cancellation to propagate.
+            // Keep cleanup independent so a secondary failure cannot replace it or skip disposal.
+            static void Cleanup(Action action)
+            {
+                try { action(); }
+                catch (Exception) { }
+            }
+
             lock (_sync)
             {
                 if (ReferenceEquals(_activeConnection, connection))
                     _activeConnection = null;
-                stopSenders = Task.WhenAll(StopPcAudioLocked(null), StopPcMicLocked(null));
+                Cleanup(() => background.Add(StopPcAudioLocked(null)));
+                Cleanup(() => background.Add(StopPcMicLocked(null)));
                 _pump.Active = false;
                 if (connection is not null)
                 {
                     connection.Mic.Requested = false;
-                    StopIncoming(connection.Mic, _micPump);
+                    Cleanup(() => StopIncoming(connection.Mic, _micPump));
                 }
-                Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null, PhoneMicProcessing = null,
-                    S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired, S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired });
-                reconciliation = ReconcilePcSpeakerMute();
+                Cleanup(() => Publish(s => s with { PhoneMic = StreamFlowState.Off, PhoneMicConfig = null, PhoneMediaConfig = null, PhoneMicProcessing = null,
+                    S1ConfigConfirmation = RemoteConfigConfirmation.NotRequired, S3ConfigConfirmation = RemoteConfigConfirmation.NotRequired }));
+                Cleanup(() => background.Add(ReconcilePcSpeakerMute()));
             }
-            await work.CancelAsync().ConfigureAwait(false);
+            await work.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await Task.WhenAll(background).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            await stopSenders.ConfigureAwait(false);
-            await reconciliation.ConfigureAwait(false);
-            try
+            if (connection is not null)
+                Cleanup(() => PublishStats(connection, writeMetrics: false));
+            if (transport is not null)
             {
-                if (connection is not null)
-                    PublishStats(connection, writeMetrics: false);
+                try { await transport.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception) { }
             }
-            finally
-            {
-                try
-                {
-                    if (transport is not null)
-                        await transport.DisposeAsync().ConfigureAwait(false);
-                }
-                finally
-                {
-                    connection?.Codec.Dispose();
-                    _pump.ClearPeaks();
-                }
-            }
+            Cleanup(() => connection?.Codec.Dispose());
+            Cleanup(_pump.ClearPeaks);
         }
     }
 

@@ -10,25 +10,26 @@ namespace MimiWire.Core.Telemetry;
 internal sealed class JsonlTelemetryWriter : IDisposable, IAsyncDisposable
 {
     private readonly Channel<object> _queue;
-    private readonly Task _consumer;
-    private Stream? _stream;
+    internal Task Completion { get; }
     private volatile bool _aborted;
     private long _dropped;
 
     internal long DroppedCount => Interlocked.Read(ref _dropped);
 
     internal JsonlTelemetryWriter(string path, int capacity = 1024, long maxBytes = 8 * 1024 * 1024,
-        Func<string, Stream>? openStream = null)
+        Func<string, Stream>? openStream = null, Task? consumerStart = null)
     {
         // Wait mode makes TryWrite return false on overflow. Producers never wait for space.
         _queue = Channel.CreateBounded<object>(new BoundedChannelOptions(capacity)
         {
-            SingleReader = true, FullMode = BoundedChannelFullMode.Wait
+            // A timed-out disposer also drains the queue.
+            SingleReader = false, FullMode = BoundedChannelFullMode.Wait
         });
-        _consumer = Task.Run(() => ConsumeAsync(path, maxBytes, openStream ?? OpenFile));
+        Completion = Task.Run(() => ConsumeAsync(path, maxBytes, openStream ?? OpenFile, consumerStart));
     }
 
-    private static Stream OpenFile(string path) => new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+    private static Stream OpenFile(string path) =>
+        new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, bufferSize: 0);
 
     private static string Utc() => DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
@@ -85,22 +86,23 @@ internal sealed class JsonlTelemetryWriter : IDisposable, IAsyncDisposable
             Interlocked.Increment(ref _dropped);
     }
 
-    private async Task ConsumeAsync(string path, long maxBytes, Func<string, Stream> openStream)
+    private async Task ConsumeAsync(string path, long maxBytes, Func<string, Stream> openStream, Task? consumerStart)
     {
+        Stream? stream = null;
         Stream Open()
         {
-            var output = openStream(path);
-            Volatile.Write(ref _stream, output);
             ObjectDisposedException.ThrowIf(_aborted, this);
-            return output;
+            return openStream(path);
         }
 
         bool writing = false;
         try
         {
+            if (consumerStart is not null) await consumerStart.ConfigureAwait(false);
             path = Path.GetFullPath(path);
+            ObjectDisposedException.ThrowIf(_aborted, this);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var stream = Open();
+            stream = Open();
             long size = stream.CanSeek ? stream.Length : 0;
             await foreach (var record in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
             {
@@ -115,7 +117,9 @@ internal sealed class JsonlTelemetryWriter : IDisposable, IAsyncDisposable
                 }
                 if (size > maxBytes - line.Length)
                 {
-                    Interlocked.Exchange(ref _stream, null)?.Dispose();
+                    var previous = stream;
+                    stream = null;
+                    previous.Dispose();
                     ObjectDisposedException.ThrowIf(_aborted, this);
                     File.Move(path, path + ".1", overwrite: true);
                     stream = Open();
@@ -132,26 +136,29 @@ internal sealed class JsonlTelemetryWriter : IDisposable, IAsyncDisposable
             // Close admission first, then account for the failed record and any accepted backlog.
             _queue.Writer.TryComplete();
             if (writing) Interlocked.Increment(ref _dropped);
-            while (_queue.Reader.TryRead(out _)) Interlocked.Increment(ref _dropped);
+            DropBacklog();
         }
-        finally { CloseStream(); }
+        finally
+        {
+            // Only the consumer closes the stream, never concurrently with Write or Flush.
+            try { stream?.Dispose(); }
+            catch (Exception) { }
+        }
     }
 
-    private void CloseStream()
+    private void DropBacklog()
     {
-        try { Interlocked.Exchange(ref _stream, null)?.Dispose(); }
-        catch (Exception) { }
+        while (_queue.Reader.TryRead(out _)) Interlocked.Increment(ref _dropped);
     }
 
     public async ValueTask DisposeAsync()
     {
         _queue.Writer.TryComplete();
-        try { await _consumer.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
+        try { await Completion.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
         catch (TimeoutException)
         {
             _aborted = true;
-            // Even Dispose can block on the outstanding write or a buffered flush.
-            _ = Task.Run(CloseStream);
+            DropBacklog();
         }
     }
 

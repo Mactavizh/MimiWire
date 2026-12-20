@@ -389,18 +389,29 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
             _locator = target.Locator;
             _run = run = Task.Run(() => SuperviseAsync(target, autoAcceptSas, qr, ready, lifetime));
         }
+        await WaitForReadyAsync(ready.Task, run, ct).ConfigureAwait(false);
+    }
+
+    internal async Task WaitForReadyAsync(Task ready, Task run, CancellationToken ct)
+    {
         try
         {
-            await Task.WhenAny(ready.Task, run).WaitAsync(ct).ConfigureAwait(false);
-            if (!ready.Task.IsCompleted)
+            await Task.WhenAny(ready, run).WaitAsync(ct).ConfigureAwait(false);
+            if (!ready.IsCompleted)
             {
                 await run.ConfigureAwait(false);
                 throw new IOException("Connection stopped before setup completed.");
             }
-            await ready.Task.ConfigureAwait(false);
+            await ready.ConfigureAwait(false);
         }
-        catch (Exception) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            // WaitAsync can observe cancellation before the continuation for an already failed setup.
+            if (ready.IsFaulted)
+            {
+                await run.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await ready.ConfigureAwait(false);
+            }
             await DisconnectAsync(run).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             throw new OperationCanceledException(ct);
         }

@@ -10,10 +10,30 @@ internal static partial class Program
     private static async Task CheckFailureRecoveryAsync()
     {
         var checks = Task.WhenAll(CheckTelemetryTeardownAsync(cancel: false),
-            CheckTelemetryTeardownAsync(cancel: true), CheckConfirmationFailureAsync());
+            CheckTelemetryTeardownAsync(cancel: true), CheckLateCancellationAsync(), CheckConfirmationFailureAsync());
         try { await checks; }
         catch when (checks.Exception is not null) { throw checks.Exception; }
-        Console.WriteLine("PASS telemetry faults during startup failure and cancellation, settings confirmation failure");
+        Console.WriteLine("PASS telemetry faults during startup, cancellation ordering and settings confirmation failure");
+    }
+
+    private static async Task CheckLateCancellationAsync()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            await using var session = new MimiWireClientSession(null, path, true, null, ephemeralIdentity: true);
+            using var caller = new CancellationTokenSource();
+            var failure = new IOException("connection failed before cancellation");
+            var ready = Task.FromException(failure);
+            caller.Cancel();
+            try
+            {
+                await session.WaitForReadyAsync(ready, Task.CompletedTask, caller.Token);
+                throw new InvalidDataException("Expected the original connection failure");
+            }
+            catch (IOException ex) when (ex == failure) { }
+        }
+        finally { File.Delete(path); }
     }
 
     // Pause connection setup before dialing, so the test controls the first failure and cancellation order.
