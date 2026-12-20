@@ -1445,7 +1445,7 @@ class MimiWireService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val builder = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_mimiwire).setContentTitle("MimiWire").setContentText(ui.contentText)
+            .setSmallIcon(R.drawable.ic_mimiwire_status).setContentTitle("MimiWire").setContentText(ui.contentText)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
         for ((label, command) in ui.actions) {
             builder.addAction(Notification.Action.Builder(null, label, notificationAction(command)).build())
