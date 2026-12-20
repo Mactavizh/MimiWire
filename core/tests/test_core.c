@@ -124,6 +124,159 @@ static void check_encoder(void)
     mw_encoder_destroy(enc);
 }
 
+/* Spec 02: a datagram carries at most 1200 payload bytes. */
+enum { UDP_BUDGET = 1200, OPUS_FRAMES = 960, PACKETS = 25 };
+enum signal_kind { TONE, SPEECH, MUSIC, TRANSITION };
+static const char *const signals[] = {"tone", "speech", "music", "silence-to-tone"};
+
+static void make_signal(float *pcm, unsigned frames, enum signal_kind kind)
+{
+    uint32_t noise = 42;
+    for (unsigned i = 0; i < frames; ++i) {
+        double t = (6.283185307179586 / MW_RATE) * i;
+        for (unsigned ch = 0; ch < MW_CHANNELS; ++ch) {
+            double value = 0.4 * sin(440 * t + ch * 0.4);
+            if (kind == TRANSITION && i < 5 * OPUS_FRAMES) {
+                value = 0;
+            } else if (kind == SPEECH) {
+                double pitch = 165 * t + 2 * sin(4 * t) + ch * 0.1;
+                value = (0.32 + 0.16 * sin(6 * t)) *
+                        (sin(pitch) + 0.45 * sin(3 * pitch) + 0.25 * sin(7 * pitch));
+            } else if (kind == MUSIC) {
+                noise = noise * 1664525u + 1013904223u;
+                value += 0.2 * sin((660 + 220 * ch) * t) + 0.12 * (2.0 * noise / UINT32_MAX - 1);
+                if (i < MW_RATE / 200) /* Transient attack 5 ms into the first packet. */
+                    value = 0;
+            }
+            pcm[i * MW_CHANNELS + ch] = (float)value;
+        }
+    }
+}
+
+static void check_opus_rollback(void)
+{
+    const mw_encoder_config_t cfg = {MW_CODEC_OPUS, MW_OPUS_AUDIO, 20, 320000, 1, 2, 0};
+    mw_encoder_t *enc = mw_encoder_create(&cfg), *reference = mw_encoder_create(&cfg);
+    CHECK(enc && reference);
+    float pcm[OPUS_FRAMES * MW_CHANNELS];
+    make_signal(pcm, OPUS_FRAMES, TONE);
+    uint8_t bytes[MW_MAX_PAYLOAD], plain[MW_MAX_PAYLOAD];
+    mw_frame_header_t h, ref;
+    for (unsigned seq = 0; seq < 3; ++seq) {
+        unsigned ts = seq * OPUS_FRAMES;
+        CHECK(mw_encoder_encode(reference, pcm, OPUS_FRAMES, ts, seq, &ref, plain, sizeof(plain)) == MW_OK);
+        unsigned primary = ref.aux ? ref.aux : ref.payload_len;
+        CHECK(primary > 2);
+        unsigned short_cap = primary >= UDP_BUDGET ? UDP_BUDGET - 1 : primary - 1;
+        CHECK(mw_encoder_encode(enc, pcm, OPUS_FRAMES, ts, seq, &h, bytes, 1) == MW_BUFFER_TOO_SMALL);
+        CHECK(mw_encoder_encode(enc, pcm, OPUS_FRAMES, ts, seq, &h, bytes, short_cap) == MW_BUFFER_TOO_SMALL);
+        CHECK(mw_encoder_encode(enc, pcm, OPUS_FRAMES, ts, seq, &h, bytes, sizeof(bytes)) == MW_OK);
+        CHECK(h.flags == ref.flags && h.aux == ref.aux && h.payload_len == ref.payload_len);
+        CHECK(memcmp(bytes, plain, h.payload_len) == 0);
+    }
+    mw_encoder_destroy(reference);
+    mw_encoder_destroy(enc);
+}
+
+static bool check_opus_budget(mw_encoder_config_t cfg, unsigned cap, enum signal_kind kind)
+{
+    /* Match the 40 ms prefill and drain the last two packets after EOS. */
+    const mw_receiver_config_t rx_cfg = receiver_config(40);
+    mw_receiver_t *rx = mw_receiver_create(&rx_cfg);
+    mw_encoder_t *enc = mw_encoder_create(&cfg);
+    CHECK(rx && enc);
+    enum { SAMPLES = OPUS_FRAMES * MW_CHANNELS, DELAY = (312 + 32) * MW_CHANNELS };
+    float pcm[PACKETS * SAMPLES], output[SAMPLES];
+    make_signal(pcm, PACKETS * OPUS_FRAMES, kind);
+    unsigned primary_bytes = 0, red = 0, previous = 0;
+    uint8_t bytes[MW_MAX_PAYLOAD], prior[MW_MAX_PAYLOAD];
+    double signal = 0, error = 0;
+    for (unsigned i = 0; i < PACKETS + 2; ++i) {
+        uint64_t now = i * 20000u;
+        if (i < PACKETS) {
+            mw_frame_header_t h;
+            int status = mw_encoder_encode(enc, pcm + i * SAMPLES, OPUS_FRAMES, i * OPUS_FRAMES,
+                                           i, &h, bytes, cap);
+            if (status != MW_OK) {
+                fprintf(stderr, "A01 %s %u kbps RED=%u cap=%u frame=%u status=%d\n",
+                        signals[kind], cfg.bitrate_bps / 1000, (unsigned)cfg.red_depth, cap, i, status);
+                mw_receiver_destroy(rx);
+                mw_encoder_destroy(enc);
+                return false;
+            }
+            CHECK(h.seq == i && h.payload_len > 0 && h.payload_len <= cap);
+            unsigned primary = h.aux ? h.aux : h.payload_len;
+            bool fits = cfg.red_depth && previous && primary + 3 + previous <= cap;
+            CHECK(!!(h.flags & MW_FLAG_RED) == fits);
+            if (fits) {
+                CHECK(h.aux && h.payload_len == primary + 3 + previous && bytes[primary] == 1);
+                CHECK(mw_read_le16(bytes + primary + 1) == previous);
+                CHECK(memcmp(bytes + primary + 3, prior, previous) == 0);
+                ++red;
+            } else {
+                CHECK(h.aux == 0);
+            }
+            memcpy(prior, bytes, primary);
+            previous = primary;
+            primary_bytes += primary;
+            if (i == PACKETS - 1)
+                h.flags |= MW_FLAG_EOS;
+            CHECK(mw_receiver_push_packet(rx, &h, bytes, h.payload_len, now) == MW_OK);
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        if (i < 2)
+            continue;
+        unsigned packet = i - 2;
+        CHECK(mw_receiver_pull_audio(rx, output, OPUS_FRAMES, packet * OPUS_FRAMES, now) == MW_OK);
+        double energy = 0;
+        for (unsigned j = 0; j < SAMPLES; ++j) {
+            CHECK(isfinite(output[j]));
+            energy += output[j] * output[j];
+            /* Align Opus AUDIO lookahead and the unity-rate Speex filter. */
+            unsigned pos = packet * SAMPLES + j;
+            if (pos >= DELAY) {
+                double sample = pcm[pos - DELAY];
+                double delta = output[j] - sample;
+                signal += sample * sample;
+                error += delta * delta;
+            }
+        }
+        if (kind == TRANSITION && packet < 5)
+            CHECK(energy < 1e-5);
+        else
+            CHECK(energy / SAMPLES > 0.001);
+    }
+    mw_receiver_stats_t st;
+    mw_receiver_get_stats(rx, &st);
+    CHECK(st.rx_packets == PACKETS && !st.rx_lost_packets && !st.rx_late_packets);
+    CHECK(!st.plc_frames && !st.underruns && !st.overruns && !st.red_recovered);
+    double snr = 10 * log10(signal / error);
+    printf("A01 %s %u kbps depth=%u cap=%u: %u primaries, RED %.1f%%, %.1f kbps primary, "
+           "%.1f dB SNR, 0 drops\n", signals[kind], cfg.bitrate_bps / 1000, (unsigned)cfg.red_depth,
+           cap, PACKETS, 100.0 * red / PACKETS, 8.0 * primary_bytes / (20 * PACKETS), snr);
+    CHECK(snr > (kind == MUSIC ? 12 : 20));
+    mw_receiver_destroy(rx);
+    mw_encoder_destroy(enc);
+    return true;
+}
+
+static void check_opus_budgets(void)
+{
+    const mw_encoder_config_t configs[] = {
+        {MW_CODEC_OPUS, MW_OPUS_AUDIO, 20, 320000, 1, 2, 0},
+        {MW_CODEC_OPUS, MW_OPUS_AUDIO, 20, 510000, 0, 2, 0},
+        {MW_CODEC_OPUS, MW_OPUS_AUDIO, 20, 510000, 1, 2, 0}
+    };
+    bool passed = true;
+    for (unsigned c = 0; c < sizeof(configs) / sizeof(configs[0]); ++c) {
+        for (enum signal_kind kind = TONE; kind <= TRANSITION; ++kind) {
+            passed &= check_opus_budget(configs[c], UDP_BUDGET, kind);
+            passed &= check_opus_budget(configs[c], MW_MAX_PAYLOAD, kind);
+        }
+    }
+    CHECK(passed);
+}
+
 static void send_pcm(mw_receiver_t *rx, uint32_t seq, uint32_t ts, uint8_t epoch,
                      uint8_t flags, const uint8_t *wire, uint64_t us)
 {
@@ -402,6 +555,8 @@ static void run_soak(bool impair)
 int main(void)
 {
     check_encoder();
+    check_opus_rollback();
+    check_opus_budgets();
     check_receiver_wrap_and_epoch();
     check_adaptive_depth_and_rebuffer();
     check_concurrent_spsc();
