@@ -431,7 +431,7 @@ public sealed partial class MimiWireClientSession
         int streamId = ReadInt(json, "stream_id");
         if (op == "error")
         {
-            if (streamId is 1 or 3 && ReadString(json, "code") == "unsupported_config")
+            if (streamId is 1 or 3 && ReadString(json, "code") is "unsupported_config" or "config_unavailable")
             {
                 bool isMic = streamId == 3;
                 var receiverStream = isMic ? connection.Mic : connection.Media;

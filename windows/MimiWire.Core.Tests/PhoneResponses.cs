@@ -8,14 +8,14 @@ using MimiWire.Core.Transport;
 
 internal static partial class Program
 {
-    private enum PhoneResponse { InitialBusy, BusyThenReady, CancelDuringBackoff, InvalidPairing, ConfigUnavailable }
+    private enum PhoneResponse { InitialBusy, BusyThenReady, AlwaysBusy, CancelDuringBackoff, InvalidPairing, ConfigUnavailable }
 
     private static async Task CheckPhoneResponsesAsync()
     {
         var checks = Task.WhenAll(Enum.GetValues<PhoneResponse>().Select(CheckPhoneResponseAsync));
         try { await checks; }
         catch when (checks.Exception is not null) { throw checks.Exception; }
-        Console.WriteLine("PASS initial Busy and revoked pairing stop, paired Busy retries with fresh keys, S3 off and prompt cancellation");
+        Console.WriteLine("PASS initial Busy and revoked pairing stop, paired Busy retries with fresh keys, S3 off, prompt cancellation and six-retry limit");
         Console.WriteLine("PASS S1 and S3 config_unavailable retain active formats and allow new proposals and ACKs");
     }
 
@@ -30,7 +30,9 @@ internal static partial class Program
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
             using var phone = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-            await using var session = new MimiWireClientSession(null, path, true, null, ephemeralIdentity: true);
+            await using var session = new MimiWireClientSession(null, path, true, null, ephemeralIdentity: true,
+                muteBackend: null, pendingMutePath: null,
+                retryDelaysMs: response == PhoneResponse.AlwaysBusy ? [10, 10, 10, 10, 10, 10] : null);
             var connecting = session.ConnectLanAsync("127.0.0.1", port, autoAcceptSas: true, ct);
             if (response == PhoneResponse.InitialBusy)
             {
@@ -77,6 +79,17 @@ internal static partial class Program
                 var revoked = await WaitSnapshotAsync(session, s => s.LinkState == LinkState.Disconnected, ct);
                 Check(revoked.StatusMessage.Contains("no longer recognizes") && !listener.Pending(),
                     "revoked pairing stops recovery immediately");
+                return;
+            }
+
+            if (response == PhoneResponse.AlwaysBusy)
+            {
+                for (int attempt = 0; attempt < 6; attempt++)
+                    await ReplyBusyAsync(listener, PairingMode.PairedResume, ct);
+                var exhausted = await WaitSnapshotAsync(session, s => s.LinkState == LinkState.Disconnected, ct);
+                Check(exhausted.StatusMessage.Contains("busy", StringComparison.OrdinalIgnoreCase) &&
+                    exhausted.PhoneMic == StreamFlowState.Off && !listener.Pending(),
+                    "six Busy replies exhaust the reconnect budget and retain the Busy error");
                 return;
             }
 

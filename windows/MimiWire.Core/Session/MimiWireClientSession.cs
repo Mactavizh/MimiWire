@@ -31,6 +31,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     private Task? _s1Selection;
     private readonly Func<CoreReceiver, MwReceiverConfig, MwStatus> _updateProfileReceiver;
     private readonly TimeProvider _setupTimeProvider;
+    private readonly int[] _retryDelaysMs;
     private Task? _run;
     private CancellationTokenSource? _connection;
     private TaskCompletionSource<bool>? _sas;
@@ -52,12 +53,14 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
     internal MimiWireClientSession(string? identityPath, string? telemetryPath, bool silentSink, string? settingsPath,
         bool ephemeralIdentity, IEndpointMuteBackend? muteBackend, string? pendingMutePath,
         Func<string, VirtualMicEndpointState>? silentMicEndpointState = null,
-        Func<CoreReceiver, MwReceiverConfig, MwStatus>? updateProfileReceiver = null, TimeProvider? setupTimeProvider = null)
+        Func<CoreReceiver, MwReceiverConfig, MwStatus>? updateProfileReceiver = null, TimeProvider? setupTimeProvider = null,
+        int[]? retryDelaysMs = null)
     {
         _identity = new IdentityStore(ephemeralIdentity ? null : identityPath, ephemeral: ephemeralIdentity);
         _settingsStore = new SettingsStore(settingsPath, ephemeral: ephemeralIdentity || (settingsPath is null && identityPath is not null));
         _updateProfileReceiver = updateProfileReceiver ?? ((receiver, config) => receiver.UpdateConfig(config));
         _setupTimeProvider = setupTimeProvider ?? TimeProvider.System;
+        _retryDelaysMs = retryDelaysMs ?? [500, 1000, 2000, 4000, 5000, 5000];
         _audioSettings = _settingsStore.Load();
         _snapshot = _snapshot with
         {
@@ -584,7 +587,7 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
 
             int retries = 0;
             bool firstAttempt = true;
-            int[] delays = [500, 1000, 2000, 4000, 5000, 5000];
+            int[] delays = _retryDelaysMs;
             while (true)
             {
                 QrAttempt? attemptQr = firstAttempt ? qr : null;
@@ -594,8 +597,10 @@ public sealed partial class MimiWireClientSession : IAsyncDisposable
                     await RunConnectionAsync(target, autoAcceptSas, attemptQr, ready, () => retries = 0, ct)
                         .ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is not PairingException && ready.Task.IsCompletedSuccessfully &&
-                    !ct.IsCancellationRequested && (ex is IOException or System.Net.Sockets.SocketException or TimeoutException))
+                catch (Exception ex) when (ready.Task.IsCompletedSuccessfully && !ct.IsCancellationRequested &&
+                    (ex is PairingException pairing
+                        ? pairing.Reason == PairingFailure.Busy && _identity.PinFor(target.Locator) is not null
+                        : ex is IOException or System.Net.Sockets.SocketException or TimeoutException))
                 {
                     if (retries >= delays.Length)
                         throw;
