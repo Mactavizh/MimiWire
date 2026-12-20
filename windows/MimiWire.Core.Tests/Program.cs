@@ -27,6 +27,7 @@ internal static partial class Program
             CheckHiFiDatagrams();
             CheckRenderAllocation();
             CheckSoftClipAndGain();
+            await CheckPresetPriorityAsync();
             await CheckAudioSettingsAndSessionLevelsAsync();
             await CheckSpeakerMuteControllerAsync();
             await CheckFailureRecoveryAsync();

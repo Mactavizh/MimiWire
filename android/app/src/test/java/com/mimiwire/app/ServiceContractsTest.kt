@@ -407,7 +407,7 @@ class ServiceContractsTest {
     }
 }
 
-private class MemoryPreferences : SharedPreferences {
+internal class MemoryPreferences : SharedPreferences {
     private val values = mutableMapOf<String, Any?>()
     override fun getAll() = values.toMutableMap()
     override fun contains(key: String) = values.containsKey(key)

@@ -1,5 +1,7 @@
 package com.mimiwire.app
 
+import com.mimiwire.app.audio.StreamAudioConfig
+import com.mimiwire.app.audio.StreamFormat
 import com.mimiwire.app.crypto.*
 import com.mimiwire.app.net.*
 import java.io.IOException
@@ -372,6 +374,26 @@ class MimiWireServerListenerTest {
                 assertEquals(16, peer.readFrame(keys, WireHeader.PONG).size)
                 await { links.any { it.udpBound } }
                 peer.block(keys)
+            }
+        }
+    }
+
+    @Test fun confirmedSenderConfigDoesNotBecomeTheNextStreamsDefault() {
+        server().use { server ->
+            server.start()
+            ready()
+            server.withUdpPeer {
+                for (id in listOf(1, 3)) {
+                    server.updateShare(ShareStatus(1, "active"), id)
+                    val sender = checkNotNull(server.streamTarget(id))
+                    val initial = sender.format
+                    val changed = StreamAudioConfig(frameMs = 20, bitrateKbps = 320)
+                    sender.acknowledge(StreamFormat(changed, initial.epoch))
+                    assertEquals(changed, server.streamConfigs()[id]?.activeConfig)
+                    server.updateShare(ShareStatus(null, "stopped"), id)
+                    server.updateShare(ShareStatus(2, "active"), id)
+                    assertEquals(initial.config, server.streamConfigs()[id]?.activeConfig)
+                }
             }
         }
     }

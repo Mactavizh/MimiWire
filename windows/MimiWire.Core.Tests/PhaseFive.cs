@@ -224,9 +224,9 @@ internal static partial class Program
     }
 
     private static async Task<(MockHandshake Handshake, IPEndPoint Client)> BindPhaseFivePeerAsync(
-        Stream stream, UdpClient udp, ECDsa phoneId, CancellationToken ct)
+        Stream stream, UdpClient udp, ECDsa phoneId, CancellationToken ct, PairingMode mode = PairingMode.Sas)
     {
-        var handshake = (await MockHandshakeAsync(stream, udp, phoneId, PairingMode.Sas, ct))!;
+        var handshake = (await MockHandshakeAsync(stream, udp, phoneId, mode, ct))!;
         try
         {
             await SendPhaseFiveControlAsync(stream, handshake.Codec, new
