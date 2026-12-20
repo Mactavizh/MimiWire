@@ -71,8 +71,13 @@ internal static partial class Program
                 "restore the four original flow/role pairs exactly as captured");
             Equal(install ? 0 : 17, result.ExitCode, "preserve installer exit status");
             Equal(1, result.UnrestoredDefaults, "report an endpoint that could not be restored");
-            Equal(install, File.Exists(pendingPath), "only a successful installer leaves pending state");
+            Check(File.Exists(pendingPath) && result.PendingChange?.RestoreDefaultsOnly == !install,
+                "failed uninstall with missing defaults leaves only a recovery record");
         }
+
+        await CheckCableVerificationAsync();
+        await CheckFailedCableInstallAsync();
+        await CheckLockedCableJournalAsync();
 
         using var cancelledState = new TestDirectory();
         string cancelledPath = Path.Combine(cancelledState.Path, "pending.json");
@@ -167,7 +172,122 @@ internal static partial class Program
             Check(restarted.LoadPendingChange() is null && !Directory.EnumerateFileSystemEntries(state.Path).Any(),
                 "completed recovery leaves no journal or temporary file");
         }
-        Console.WriteLine("PASS VB-Cable 3010 cross-reboot durability, manual S3 protection, default recovery and cleanup");
+        Console.WriteLine("PASS VB-Cable signature gate, failed setup recovery, locked cleanup, 3010 cross-reboot durability, manual S3 protection, default recovery and cleanup");
+    }
+
+    private static async Task CheckCableVerificationAsync()
+    {
+        Check(VirtualCableManager.IsVbAudioPublisher(new("CN=BUREL VINCENT Entrepreneur individuel, C=FR")) &&
+            VirtualCableManager.IsVbAudioPublisher(new("CN=VB-Audio Software")) &&
+            !VirtualCableManager.IsVbAudioPublisher(new("CN=Other VB-Audio Software, OU=VB-Audio")) &&
+            !VirtualCableManager.IsVbAudioPublisher(new("CN=Microsoft Corporation")),
+            "match the exact authenticated publisher, not a substring or unrelated subject field");
+
+        foreach (bool? trusted in new bool?[] { null, false, true })
+        {
+            using var state = new TestDirectory();
+            string path = Path.Combine(state.Path, "pending.json");
+            var events = new List<string>();
+            string? setup = null;
+            FileStream? locked = null;
+            var manager = new VirtualCableManager(new RestartCableDefaults(), path,
+                downloadSetup: root =>
+                {
+                    using var archive = MakeArchive([("VBCABLE_Setup_x64.exe", 0)]);
+                    setup = VirtualCableManager.ExtractSetup(archive, root);
+                    events.Add("extracted");
+                    return Task.FromResult(setup);
+                },
+                verifySetup: trusted is null ? null : file =>
+                {
+                    Check(file == setup && File.Exists(file), "verify the extracted executable");
+                    events.Add("verified");
+                    return trusted.Value;
+                },
+                launchInstaller: info =>
+                {
+                    events.Add("launch");
+                    Check(info.FileName == setup && info.Verb == "runas" && info.UseShellExecute,
+                        "only elevate the verified executable");
+                    locked = File.OpenRead(info.FileName);
+                    return Task.FromResult(31);
+                });
+            try
+            {
+                var result = await manager.ChangeAsync(true, _ => { });
+                Check(trusted == true && events.SequenceEqual(["extracted", "verified", "launch"]),
+                    "verify before requesting elevation");
+                Check(result is { ExitCode: 31, Cancelled: false, UnrestoredDefaults: 0, PendingChange: null } &&
+                    File.Exists(setup), "locked extraction directory cannot mask the installer result");
+            }
+            catch (VirtualCableVerificationException) when (trusted != true)
+            {
+                Check(events.SequenceEqual(trusted is null ? ["extracted"] : ["extracted", "verified"]) &&
+                    !File.Exists(path) && !File.Exists(setup),
+                    "real WinVerifyTrust on unsigned EXE and injected rejection both prevent launch and journaling");
+            }
+            finally
+            {
+                if (locked is not null)
+                {
+                    locked.Dispose();
+                    Directory.Delete(Path.GetDirectoryName(setup!)!, recursive: true);
+                }
+            }
+        }
+    }
+
+    private static async Task CheckFailedCableInstallAsync()
+    {
+        using var state = new TestDirectory();
+        string path = Path.Combine(state.Path, "pending.json");
+        var manager = new VirtualCableManager(new RestartCableDefaults(), path);
+        var clean = await manager.RunInstallerAndRestoreAsync(true, () => Task.FromResult(17), _ => { });
+        Check(clean is { ExitCode: 17, Cancelled: false, UnrestoredDefaults: 0, PendingChange: null } &&
+            !File.Exists(path), "failed installation with restored defaults clears the journal");
+
+        var original = new FakeCableDefaults();
+        var failed = await new VirtualCableManager(original, path)
+            .RunInstallerAndRestoreAsync(true, () => Task.FromResult(23), _ => { });
+        Check(failed is { ExitCode: 23, Cancelled: false, UnrestoredDefaults: 1 } && File.Exists(path),
+            "failed installation must preserve both the error and the recovery journal");
+        var devices = new RestartCableDefaults();
+        devices.Current[(0, 0)] = null;
+        devices.Current[(1, 1)] = new(1, 1, "manual mic");
+        var restarted = new VirtualCableManager(devices, path);
+        var recovery = restarted.LoadPendingChange()!;
+        Check(failed.PendingChange is { RestoreDefaultsOnly: true, AutoSelectCableMic: false } &&
+            recovery.RestoreDefaultsOnly && recovery.Defaults.SequenceEqual(original.Snapshot) && !recovery.RequiresReboot &&
+            !recovery.AutoSelectCableMic, "failed setup only retries original defaults after restart");
+        static Task NoSelection() => throw new InvalidOperationException("failed setup must never reconcile S3");
+        int? waiting = await new VirtualCableManager(original, path)
+            .TryCompletePendingChangeAsync(recovery, true, true, NoSelection);
+        Check(waiting == 1 && File.Exists(path), "retry missing defaults even if both cable endpoints appear");
+        int? restored = await restarted.TryCompletePendingChangeAsync(recovery, false, false, NoSelection);
+        Check(restored == 0 && devices.Restored.SequenceEqual(["speakers"]) &&
+            devices.Current[(1, 1)]?.Id == "manual mic" && !File.Exists(path),
+            "recover without cable endpoints, preserve manual choices and clear the record");
+    }
+
+    private static async Task CheckLockedCableJournalAsync()
+    {
+        using var state = new TestDirectory();
+        string path = Path.Combine(state.Path, "pending.json");
+        var manager = new VirtualCableManager(new RestartCableDefaults(), path);
+        FileStream? locked = null;
+        try
+        {
+            var result = await manager.RunInstallerAndRestoreAsync(true, () =>
+            {
+                locked = File.OpenRead(path);
+                return Task.FromResult(29);
+            }, _ => { });
+            Check(result is { ExitCode: 29, Cancelled: false, UnrestoredDefaults: 0, PendingChange: null } &&
+                File.Exists(path), "a locked journal cannot mask the installer failure");
+            Check(manager.LoadPendingChange() is { RestoreDefaultsOnly: true, AutoSelectCableMic: false },
+                "an undeletable journal from failed setup must not trigger S3 on restart");
+        }
+        finally { locked?.Dispose(); }
     }
 
     private sealed class RestartCableDefaults : IDefaultAudioDeviceRestorer
