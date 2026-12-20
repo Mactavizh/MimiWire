@@ -300,6 +300,8 @@ class SourceMuteAndVolumeTest {
 
         backend.throwIllegalState = false
         coordinator.reconcilePending()
+        assertTrue(backend.streamMuted)
+        assertTrue(coordinator.confirmRestorePendingUnmute())
         assertFalse(backend.streamMuted)
         assertFalse(backend.pendingUnmute)
         assertNull(coordinator.lastHint)
@@ -363,6 +365,8 @@ class SourceMuteAndVolumeTest {
 
         backend.denyWrites = false
         coordinator.reconcilePending()
+        assertTrue(backend.streamMuted)
+        assertTrue(coordinator.confirmRestorePendingUnmute())
         assertFalse(backend.streamMuted)
         assertFalse(backend.pendingUnmute)
     }
@@ -487,6 +491,73 @@ class SourceMuteAndVolumeTest {
         assertTrue(coordinator.confirmRestoreLegacyPending())
         assertEquals(0, backend.music)
         assertFalse(coordinator.hasLegacyPending)
+    }
+
+    @Test fun crashRecoveryNeverTakesOwnershipOrUnmutesAManualRemute() {
+        for (operation in listOf("reconcile", "stop", "start", "root")) {
+            val backend = FakeVolumeBackend()
+            SourceMuteCoordinator(backend).apply(true, false)
+            backend.streamMuted = false
+            backend.streamMuted = true
+            backend.events.clear()
+            val recovered = SourceMuteCoordinator(backend)
+            when (operation) {
+                "reconcile" -> recovered.reconcilePending()
+                "stop" -> recovered.apply(false, false)
+                "start" -> recovered.apply(true, true)
+                "root" -> recovered.applyForCapture(CaptureMode.RootSubmix, true, false)
+            }
+            assertFalse(operation, "unmute" in backend.events || "mute" in backend.events)
+            assertTrue(backend.streamMuted && backend.pendingUnmute)
+            assertFalse(recovered.isMuted)
+            val state = recovered.dashboard(Dashboard())
+            assertTrue(state.sourceMuteRestorePending)
+            assertTrue(state.sourceMuteHint.orEmpty().contains("确认"))
+        }
+    }
+
+    @Test fun explicitRestoreClearsOnlyRecoveredMuteAndIgnoresStaleActions() {
+        val backend = FakeVolumeBackend().apply { streamMuted = true; pendingUnmute = true }
+        val recovered = SourceMuteCoordinator(backend)
+        assertTrue(recovered.confirmRestorePendingUnmute())
+        assertFalse(backend.streamMuted)
+        assertFalse(backend.pendingUnmute)
+        assertNull(recovered.lastHint)
+        recovered.apply(true, false)
+        recovered.dismissPendingUnmute()
+        recovered.confirmRestorePendingUnmute()
+        assertTrue(backend.streamMuted && backend.pendingUnmute && recovered.isMuted)
+        recovered.apply(false, false)
+        assertFalse(backend.streamMuted)
+        assertFalse(backend.pendingUnmute)
+        assertEquals(2, backend.events.count { it == "unmute" })
+    }
+
+    @Test fun explicitDismissKeepsManualMuteEvenIfCleanupMustRetry() {
+        for (fail in listOf(false, true)) {
+            val backend = FakeVolumeBackend().apply { streamMuted = true; pendingUnmute = true; failClear = fail }
+            val recovered = SourceMuteCoordinator(backend)
+            assertEquals(!fail, recovered.dismissPendingUnmute())
+            assertEquals(fail, backend.pendingUnmute)
+            assertFalse(recovered.sourceMuteRestorePending)
+            backend.failClear = false
+            SourceMuteCoordinator(backend).reconcilePending()
+            assertTrue(backend.streamMuted)
+            assertFalse(backend.pendingUnmute)
+            assertFalse("unmute" in backend.events)
+        }
+    }
+
+    @Test fun staleUnmuteRecordIsClearedQuietly() {
+        val backend = FakeVolumeBackend().apply { pendingUnmute = true }
+        val recovered = SourceMuteCoordinator(backend)
+        recovered.reconcilePending()
+        assertEquals(listOf("clear"), backend.events)
+        assertFalse(backend.pendingUnmute)
+        assertNull(recovered.lastHint)
+        backend.streamMuted = true
+        recovered.confirmRestorePendingUnmute()
+        assertTrue(backend.streamMuted)
     }
 
     private class FakeVolumeBackend : VolumeBackend {

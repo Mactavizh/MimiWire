@@ -4,13 +4,20 @@ import com.mimiwire.app.audio.WavRecorder
 import com.mimiwire.app.audio.WavRecordingResult
 import com.mimiwire.app.audio.WavRecordingState
 import com.mimiwire.app.audio.WavRecordingStatus
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -104,6 +111,9 @@ class WavRecorderTest {
         assertEquals(WavRecordingState.SAVED, saved.state)
         assertEquals(file.absolutePath, saved.path)
         assertNull(saved.error)
+        assertNull(saved.warning)
+        assertEquals(0L, saved.droppedChunks)
+        assertEquals(false, saved.reachedSizeLimit)
         val newer = recording.copy(recordingId = 9, recordingStartedElapsedMs = 505)
         assertEquals(newer, newer.completed(completion))
         assertEquals(newer, newer.saving(8))
@@ -121,6 +131,100 @@ class WavRecorderTest {
         assertNull(failed.path)
         assertEquals("existing", file.readText())
         assertEquals(failed, failed.completed(WavRecordingResult(9, file.path, null)))
+    }
+
+    private fun status(result: WavRecordingResult): WavRecordingStatus {
+        val status = WavRecordingStatus(state = WavRecordingState.RECORDING).completed(result)
+        assertEquals(result.droppedChunks, status.droppedChunks)
+        assertEquals(result.reachedSizeLimit, status.reachedSizeLimit)
+        assertEquals(result.warning, status.warning)
+        return status
+    }
+
+    @Test fun overflowReportsMissingChunksWithAndWithoutTruncation() {
+        for (limited in listOf(false, true)) {
+            val gate = CountDownLatch(1)
+            val file = object : File(temporaryFolder.root, "busy-$limited.wav") {
+                override fun createNewFile(): Boolean {
+                    check(gate.await(5, TimeUnit.SECONDS))
+                    return super.createNewFile()
+                }
+            }
+            var result: WavRecordingResult? = null
+            val recorder = testRecorder(file, maxFileBytes = if (limited) 52L else 4096L) { result = it }
+            recorder.use {
+                try {
+                    val frame = floatArrayOf(1f, -1f)
+                    repeat(67) { recorder.offerPcmFloat(frame, frame.size) }
+                } finally {
+                    gate.countDown()
+                }
+            }
+            assertEquals(3L, recorder.droppedChunks)
+            val saved = status(checkNotNull(result))
+            assertEquals(WavRecordingState.SAVED, saved.state)
+            assertEquals(file.absolutePath, saved.path)
+            assertNull(saved.error)
+            assertEquals(3L, saved.droppedChunks)
+            assertEquals(limited, saved.reachedSizeLimit)
+            val warning = checkNotNull(saved.warning)
+            assertTrue(warning.contains("3 个音频块") && warning.contains("缺失"))
+            assertEquals(limited, warning.contains("上限"))
+        }
+    }
+
+    @Test fun sizeLimitStopsAutomaticallyWithFrameAlignedHeaderAndWarning() {
+        for (samples in listOf(4, 10)) {
+            val file = temporaryFolder.root.resolve("limit-$samples.wav")
+            val done = CountDownLatch(1)
+            var result: WavRecordingResult? = null
+            testRecorder(file, maxFileBytes = 53L) { result = it; done.countDown() }.use {
+                it.offerPcmFloat(FloatArray(samples), samples)
+                assertTrue(done.await(5, TimeUnit.SECONDS))
+            }
+            val wav = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(52, wav.limit())
+            assertEquals(44, wav.getInt(4))
+            assertEquals(8, wav.getInt(40))
+            val saved = status(checkNotNull(result))
+            assertEquals(WavRecordingState.SAVED, saved.state)
+            assertEquals(file.absolutePath, saved.path)
+            assertNull(saved.error)
+            assertEquals(0L, saved.droppedChunks)
+            assertTrue(saved.reachedSizeLimit)
+            assertTrue(saved.warning.orEmpty().contains("上限"))
+        }
+    }
+
+    @Test fun writeFailureWinsOverFinalizeFailureAndFinalizeAloneAlsoFails() {
+        for (failWrite in listOf(true, false)) {
+            val file = temporaryFolder.root.resolve("broken-$failWrite.wav")
+            val primary = IOException("disk full")
+            val secondary = IOException("cannot finalize")
+            var result: WavRecordingResult? = null
+            var finalized = false
+            val recorder = testRecorder(file, openOutput = {
+                object : RandomAccessFile(it, "rw") {
+                    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                        if (failWrite) throw primary
+                        super.write(bytes, offset, length)
+                    }
+                    override fun setLength(newLength: Long) {
+                        finalized = true
+                        throw secondary
+                    }
+                }
+            }) { result = it }
+            recorder.use { it.offerPcmFloat(floatArrayOf(1f, 1f), 2) }
+            assertTrue(finalized)
+            val expected = if (failWrite) primary else secondary
+            assertSame(expected, recorder.failure)
+            val failed = status(checkNotNull(result))
+            assertEquals(WavRecordingState.FAILED, failed.state)
+            assertNull(failed.path)
+            assertNull(failed.warning)
+            assertTrue(failed.error.orEmpty().contains(checkNotNull(expected.message)))
+        }
     }
 
     private fun ByteBuffer.fourCc() = ByteArray(4).also { get(it) }.toString(Charsets.US_ASCII)
