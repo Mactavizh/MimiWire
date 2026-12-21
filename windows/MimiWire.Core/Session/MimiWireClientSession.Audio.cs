@@ -73,13 +73,17 @@ public sealed partial class MimiWireClientSession
     {
         lock (_sync)
         {
-            bool changed = ProfileChanged(_audioSettings, settings) || _profileApplyPending;
+            bool changed = EncodingProfileChanged(_audioSettings, settings);
             return ApplySettingsCoreAsync(settings, changed, _activeConnection?.Id, ct);
         }
     }
 
-    private static bool ProfileChanged(AudioSettings previous, AudioSettings settings) =>
-        previous.ActivePreset != settings.ActivePreset || settings.ActivePreset == "custom" && settings.Custom != previous.Custom;
+    private static bool EncodingProfileChanged(AudioSettings previous, AudioSettings settings) =>
+        previous.ActivePreset != settings.ActivePreset ||
+        settings.ActivePreset == "custom" && !settings.Custom.HasSameEncoding(previous.Custom);
+
+    private static bool ReceiverProfileChanged(AudioSettings previous, AudioSettings settings, TransportKind? kind) =>
+        AudioPresets.Receiver(previous, kind) != AudioPresets.Receiver(settings, kind);
 
     internal Task<AudioSettingsApplyResult> ApplySettingsCoreAsync(AudioSettings settings, bool reapplyProfile,
         long? expectedConnectionId, CancellationToken ct) => Task.Run(async () =>
@@ -97,8 +101,8 @@ public sealed partial class MimiWireClientSession
                 var kind = connection?.Kind ?? TransportKind.LanUdp;
                 var config = AudioPresets.ResolveForTransport(settings, kind);
                 bool applyLive = reapplyProfile && expectedConnectionId is not null && connection?.Id == expectedConnectionId;
-                bool audioChanged = applyLive || connection is null &&
-                    (reapplyProfile || _profileApplyPending || ProfileChanged(previous, settings));
+                bool updateReceiver = applyLive || _profileApplyPending ||
+                    ReceiverProfileChanged(previous, settings, connection?.Kind);
                 _settingsStore.Save(settings);
                 saved = true;
                 _audioSettings = settings;
@@ -118,22 +122,22 @@ public sealed partial class MimiWireClientSession
                     MutePcSpeakersWhenStreaming = settings.MutePcSpeakersWhenStreaming
                 });
                 reconciliation = ReconcilePcSpeakerMute();
-                if (audioChanged)
+                if (updateReceiver)
                 {
                     _profileApplyPending = true;
                     var receiver = AudioPresets.Receiver(settings, connection?.Kind);
                     if (_updateProfileReceiver(_receiver, receiver) != MwStatus.Ok ||
                         _updateProfileReceiver(_micReceiver, receiver) != MwStatus.Ok)
                         throw new ArgumentException("The audio receiver rejected this profile.", nameof(settings));
+                    _profileApplyPending = false;
+                }
+                if (applyLive && connection is not null)
+                {
                     if (_pcSender is { Config: not null } pc && !ConfigurePcAudio(pc, config) ||
                         _pcMicSender is { Config: not null } pcMic && !ConfigurePcAudio(pcMic, config))
                         throw new InvalidOperationException("A local audio sender rejected the profile.");
-                    _profileApplyPending = false;
-                    if (applyLive && connection is not null)
-                    {
-                        QueuePresetProposal(connection, mic: false, config);
-                        QueuePresetProposal(connection, mic: true, config);
-                    }
+                    QueuePresetProposal(connection, mic: false, config);
+                    QueuePresetProposal(connection, mic: true, config);
                 }
             }
             await reconciliation.ConfigureAwait(false);

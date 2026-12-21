@@ -128,8 +128,9 @@ internal sealed class AppSettingsCoordinator : IAsyncDisposable
                 return Task.FromResult(new AppSettingsCommitResult(_desired.Revision, AppSettingsSubmission.Invalid,
                     false, false, default, default, ex));
             }
-            // Coalescing unrelated edits must not retarget an earlier preset to a new phone.
-            if (patch.ActivePreset is not null || next.ActivePreset == "custom" && next.Custom != _desired.Settings.Custom)
+            // Coalescing unrelated or receiver-only edits must not trigger remote negotiation or retarget an earlier preset.
+            if (patch.ActivePreset is not null ||
+                next.ActivePreset == "custom" && !next.Custom.HasSameEncoding(_desired.Settings.Custom))
                 _preset = (true, _activeConnectionId());
             _desired = new(_desired.Revision + 1, next);
             var completion = new TaskCompletionSource<AppSettingsCommitResult>(TaskCreationOptions.RunContinuationsAsynchronously);

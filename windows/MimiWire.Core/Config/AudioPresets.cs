@@ -12,7 +12,12 @@ public sealed record AudioPreset(string Label, string Codec, string? OpusApp, in
 
 public sealed record CustomAudioProfile(string Codec = "opus", string OpusApp = "audio", int FrameMs = 10,
     int BitrateKbps = 160, int RedDepthUdp = 1, string BufferMode = "adaptive", int TargetBufMs = 40,
-    int MaxBufMs = 120, float GainDb = 0, bool LimiterEnabled = true);
+    int MaxBufMs = 120, float GainDb = 0, bool LimiterEnabled = true)
+{
+    internal bool HasSameEncoding(CustomAudioProfile other) =>
+        Codec == other.Codec && OpusApp == other.OpusApp && FrameMs == other.FrameMs &&
+        BitrateKbps == other.BitrateKbps && RedDepthUdp == other.RedDepthUdp;
+}
 
 [JsonConverter(typeof(JsonStringEnumConverter<ThemeMode>))]
 public enum ThemeMode { System, Light, Dark }

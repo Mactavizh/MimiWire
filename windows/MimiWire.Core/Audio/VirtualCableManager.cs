@@ -5,21 +5,39 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace MimiWire.Core.Audio;
 
-internal sealed class VirtualCableVerificationException : Exception { }
+internal enum VirtualCableVerificationFailure
+{
+    UntrustedSignature,
+    CertificateRevoked,
+    RevocationCheckUnavailable,
+    PublisherMismatch
+}
+
+internal sealed class VirtualCableVerificationException(
+    VirtualCableVerificationFailure failure = VirtualCableVerificationFailure.UntrustedSignature,
+    int winTrustStatus = 0) : Exception
+{
+    internal VirtualCableVerificationFailure Failure { get; } = failure;
+    internal int WinTrustStatus { get; } = winTrustStatus;
+}
+
 internal enum VirtualCableProgress { Downloading, WaitingForInstaller, RestoringDefaults }
+
+[JsonConverter(typeof(JsonStringEnumConverter<PendingVirtualCableStage>))]
+internal enum PendingVirtualCableStage { RestoreOnly, Confirmed, Completed }
+
 internal sealed record PendingVirtualCableChange(
     bool Install,
     IReadOnlyList<DefaultAudioEndpoint> Defaults,
     bool RequiresReboot = false,
     string? InstallerBootSessionId = null,
     bool AutoSelectCableMic = true,
-    bool RestoreDefaultsOnly = false,
-    bool InstallerConfirmed = false,
-    bool Completed = false);
+    PendingVirtualCableStage Stage = PendingVirtualCableStage.RestoreOnly);
 internal readonly record struct VirtualCableResult(int ExitCode, bool Cancelled, int UnrestoredDefaults,
     PendingVirtualCableChange? PendingChange);
 
@@ -39,7 +57,6 @@ internal sealed class VirtualCableManager(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MimiWire", "pending_vb_cable.json");
     private readonly Func<string?> _bootSessionId = bootSessionId ?? DefaultBootSessionId;
     private string CompletionMarker => _pendingPath + ".completed";
-    private PendingVirtualCableChange? _cleanupOnly;
 
     [DllImport("ntdll.dll")]
     private static extern int NtQuerySystemInformation(int infoClass, byte[] buffer, int length, out int returnLength);
@@ -66,7 +83,12 @@ internal sealed class VirtualCableManager(
             string setup = await (downloadSetup ?? DownloadSetupAsync)(temp.FullName).ConfigureAwait(false);
             // Deny changes to the executable between verification and elevation.
             using var guard = File.OpenRead(setup);
-            if (!(verifySetup ?? VerifySetup)(setup)) throw new VirtualCableVerificationException();
+            if (verifySetup is not null)
+            {
+                if (!verifySetup(setup)) throw new VirtualCableVerificationException();
+            }
+            else
+                VerifySetupOrThrow(setup);
 
             var info = new ProcessStartInfo(setup, install ? "-i -h" : "-u -h")
             {
@@ -104,7 +126,15 @@ internal sealed class VirtualCableManager(
              name.Equals("VB-Audio Software", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static unsafe bool VerifySetup(string path)
+    internal static VirtualCableVerificationFailure ClassifyWinTrustStatus(int status) => status switch
+    {
+        unchecked((int)0x800B010C) => VirtualCableVerificationFailure.CertificateRevoked, // CERT_E_REVOKED
+        unchecked((int)0x80092013) or unchecked((int)0x800B010E) or unchecked((int)0x80092012)
+            => VirtualCableVerificationFailure.RevocationCheckUnavailable, // CRYPT_E_REVOCATION_OFFLINE / CERT_E_REVOCATION_FAILURE / CRYPT_E_NO_REVOCATION_CHECK
+        _ => VirtualCableVerificationFailure.UntrustedSignature
+    };
+
+    private static unsafe void VerifySetupOrThrow(string path)
     {
         Guid action = new("00AAC56B-CD44-11D0-8CC2-00C04FC295EE"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
         fixed (char* name = path)
@@ -121,18 +151,29 @@ internal sealed class VirtualCableManager(
             };
             try
             {
-                if (WinVerifyTrust(-1, &action, &data) != 0 || data.State == 0) return false;
+                int status = WinVerifyTrust(-1, &action, &data);
+                if (status != 0)
+                    throw new VirtualCableVerificationException(ClassifyWinTrustStatus(status), status);
+                if (data.State == 0)
+                    throw new VirtualCableVerificationException(VirtualCableVerificationFailure.UntrustedSignature);
                 // Read the exact leaf authenticated by WinTrust, including for multi-signed files.
                 nint provider = WTHelperProvDataFromStateData(data.State);
-                if (provider == 0) return false;
+                if (provider == 0)
+                    throw new VirtualCableVerificationException(VirtualCableVerificationFailure.UntrustedSignature);
                 nint signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
-                if (signer == 0) return false;
+                if (signer == 0)
+                    throw new VirtualCableVerificationException(VirtualCableVerificationFailure.UntrustedSignature);
                 var leaf = WTHelperGetProvCertFromChain(signer, 0);
-                if (leaf == null || leaf->Certificate == 0) return false;
+                if (leaf == null || leaf->Certificate == 0)
+                    throw new VirtualCableVerificationException(VirtualCableVerificationFailure.UntrustedSignature);
                 using var certificate = new X509Certificate2(leaf->Certificate);
-                return IsVbAudioPublisher(certificate.SubjectName);
+                if (!IsVbAudioPublisher(certificate.SubjectName))
+                    throw new VirtualCableVerificationException(VirtualCableVerificationFailure.PublisherMismatch);
             }
-            catch (CryptographicException) { return false; }
+            catch (CryptographicException)
+            {
+                throw new VirtualCableVerificationException(VirtualCableVerificationFailure.UntrustedSignature);
+            }
             finally
             {
                 data.StateAction = 2; // WTD_STATEACTION_CLOSE
@@ -184,17 +225,17 @@ internal sealed class VirtualCableManager(
     {
         // Until success is confirmed, even an undeletable journal may only restore defaults.
         var pending = new PendingVirtualCableChange(install, defaults.CaptureDefaults(),
-            AutoSelectCableMic: false, RestoreDefaultsOnly: true, InstallerConfirmed: false);
+            AutoSelectCableMic: false, Stage: PendingVirtualCableStage.RestoreOnly);
         // Never discard the restart guard while a previous journal is still locked.
         if (File.Exists(CompletionMarker))
         {
             File.Delete(_pendingPath);
             File.Delete(CompletionMarker);
         }
-        _cleanupOnly = null;
         SavePendingChange(pending);
         bool cancelled = false;
         int exitCode = -1, unrestored = 0;
+        PendingVirtualCableChange? remaining = null;
         try
         {
             report(VirtualCableProgress.WaitingForInstaller);
@@ -204,8 +245,7 @@ internal sealed class VirtualCableManager(
                 bool reboot = exitCode is 1641 or 3010;
                 pending = pending with
                 {
-                    RestoreDefaultsOnly = false,
-                    InstallerConfirmed = true,
+                    Stage = PendingVirtualCableStage.Confirmed,
                     AutoSelectCableMic = install && autoSelectCableMic,
                     RequiresReboot = reboot,
                     InstallerBootSessionId = reboot ? _bootSessionId() : null
@@ -221,32 +261,43 @@ internal sealed class VirtualCableManager(
                 report(VirtualCableProgress.RestoringDefaults);
                 unrestored = RestoreDefaults(pending);
             }
-            if (pending.RestoreDefaultsOnly && unrestored == 0) FinishRecovery(pending);
+            remaining = pending.Stage == PendingVirtualCableStage.RestoreOnly && unrestored == 0
+                ? (FinishRecovery() ? null : AsCompleted(pending))
+                : pending;
         }
-        return new(exitCode, cancelled, unrestored, pending.RestoreDefaultsOnly && unrestored == 0 ? _cleanupOnly : pending);
+        return new(exitCode, cancelled, unrestored, remaining);
+    }
+
+    internal static PendingVirtualCableChange? DeserializePendingChange(byte[] utf8)
+    {
+        var pending = JsonSerializer.Deserialize<PendingVirtualCableChange>(utf8);
+        if (pending is null) return null;
+        using var doc = JsonDocument.Parse(utf8);
+        var root = doc.RootElement;
+        if (!root.TryGetProperty(nameof(PendingVirtualCableChange.Stage), out _))
+        {
+            bool completed = root.TryGetProperty("Completed", out var c) && c.ValueKind == JsonValueKind.True;
+            bool confirmed = root.TryGetProperty("InstallerConfirmed", out var ic) && ic.ValueKind == JsonValueKind.True;
+            bool restoreOnly = root.TryGetProperty("RestoreDefaultsOnly", out var r) && r.ValueKind == JsonValueKind.True;
+            var stage = completed ? PendingVirtualCableStage.Completed
+                : confirmed && !restoreOnly ? PendingVirtualCableStage.Confirmed
+                : PendingVirtualCableStage.RestoreOnly;
+            pending = pending with { Stage = stage };
+        }
+        return pending;
     }
 
     internal PendingVirtualCableChange? LoadPendingChange()
     {
-        if (_cleanupOnly is not null) return _cleanupOnly;
         try
         {
-            var pending = JsonSerializer.Deserialize<PendingVirtualCableChange>(File.ReadAllBytes(_pendingPath));
+            var pending = DeserializePendingChange(File.ReadAllBytes(_pendingPath));
             if (pending is null) return null;
-            if (pending.Completed)
+            if (pending.Stage == PendingVirtualCableStage.Completed || File.Exists(CompletionMarker))
+                return FinishRecovery() ? null : AsCompleted(pending);
+            return pending.Stage == PendingVirtualCableStage.Confirmed ? pending : pending with
             {
-                DeletePendingChange();
-                return null;
-            }
-            if (File.Exists(CompletionMarker))
-            {
-                FinishRecovery(pending);
-                return _cleanupOnly;
-            }
-            return pending.InstallerConfirmed ? pending : pending with
-            {
-                RestoreDefaultsOnly = true, AutoSelectCableMic = false,
-                RequiresReboot = false, InstallerBootSessionId = null
+                AutoSelectCableMic = false, RequiresReboot = false, InstallerBootSessionId = null
             };
         }
         catch (FileNotFoundException) { return null; }
@@ -261,14 +312,33 @@ internal sealed class VirtualCableManager(
         return updated;
     }
 
+    private PendingVirtualCableChange? DeserializePendingChangeOrNull()
+    {
+        try { return DeserializePendingChange(File.ReadAllBytes(_pendingPath)); }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (JsonException) { return null; }
+    }
+
     internal async Task<int?> TryCompletePendingChangeAsync(PendingVirtualCableChange pending,
         bool renderPresent, bool capturePresent, Func<Task> reconcileMicSelection)
     {
-        if (_cleanupOnly is not null || pending.Completed)
-            return FinishRecovery(_cleanupOnly ?? pending) ? 0 : null;
-        if (!pending.RestoreDefaultsOnly && (renderPresent != pending.Install || capturePresent != pending.Install))
+        if (pending.Stage == PendingVirtualCableStage.Completed)
+        {
+            if (File.Exists(CompletionMarker))
+                return FinishRecovery() ? 0 : null;
+            if (!File.Exists(_pendingPath))
+                return 0;
+            return DeserializePendingChangeOrNull() is { Stage: PendingVirtualCableStage.Completed }
+                ? (FinishRecovery() ? 0 : null)
+                : null;
+        }
+        if (File.Exists(CompletionMarker))
+            return FinishRecovery() ? 0 : null;
+        if (pending.Stage == PendingVirtualCableStage.Confirmed &&
+            (renderPresent != pending.Install || capturePresent != pending.Install))
             return null;
-        if (!pending.RestoreDefaultsOnly && pending.RequiresReboot)
+        if (pending.Stage == PendingVirtualCableStage.Confirmed && pending.RequiresReboot)
         {
             string? currentBootId = _bootSessionId();
             if (string.IsNullOrEmpty(pending.InstallerBootSessionId))
@@ -286,8 +356,8 @@ internal sealed class VirtualCableManager(
         }
 
         int unrestored = await Task.Run(() => RestoreDefaults(pending));
-        if (!pending.RestoreDefaultsOnly) await reconcileMicSelection();
-        if (unrestored == 0 && !FinishRecovery(pending)) return null;
+        if (pending.Stage == PendingVirtualCableStage.Confirmed) await reconcileMicSelection();
+        if (unrestored == 0 && !FinishRecovery()) return null;
         return unrestored;
     }
 
@@ -322,28 +392,22 @@ internal sealed class VirtualCableManager(
         return true;
     }
 
-    private bool FinishRecovery(PendingVirtualCableChange pending)
+    private bool FinishRecovery()
     {
-        var completed = pending with { Completed = true, RestoreDefaultsOnly = true, AutoSelectCableMic = false };
-        // Atomic replacement also needs delete sharing. A reader may still permit an in-place write.
-        if (DeletePendingChange() || TryCleanup(() =>
-        {
-            using var file = new FileStream(_pendingPath, FileMode.Open, FileAccess.Write, FileShare.Read);
-            file.Write(JsonSerializer.SerializeToUtf8Bytes(completed));
-            file.SetLength(file.Position);
-            file.Flush(flushToDisk: true);
-        }))
-        {
-            _cleanupOnly = null;
-            return true;
-        }
-
-        // Read-only sharing prevents both operations. Retain cleanup work and protect restarts too.
-        _cleanupOnly = completed;
+        if (DeletePendingChange()) return true;
+        // Keep a sibling completion marker so restarts never replay an already-finished journal.
         if (!File.Exists(CompletionMarker))
             TryCleanup(() => File.Open(CompletionMarker, FileMode.CreateNew, FileAccess.Write).Dispose());
         return false;
     }
+
+    private static PendingVirtualCableChange AsCompleted(PendingVirtualCableChange pending) => pending with
+    {
+        Stage = PendingVirtualCableStage.Completed,
+        AutoSelectCableMic = false,
+        RequiresReboot = false,
+        InstallerBootSessionId = null
+    };
 
     private static bool TryCleanup(Action cleanup)
     {

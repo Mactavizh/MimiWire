@@ -71,7 +71,7 @@ internal static partial class Program
                 "restore the four original flow/role pairs exactly as captured");
             Equal(install ? 0 : 17, result.ExitCode, "preserve installer exit status");
             Equal(1, result.UnrestoredDefaults, "report an endpoint that could not be restored");
-            Check(File.Exists(pendingPath) && result.PendingChange?.RestoreDefaultsOnly == !install,
+            Check(File.Exists(pendingPath) && result.PendingChange?.Stage == (install ? PendingVirtualCableStage.Confirmed : PendingVirtualCableStage.RestoreOnly),
                 "failed uninstall with missing defaults leaves only a recovery record");
         }
 
@@ -193,6 +193,15 @@ internal static partial class Program
         })
             Check(!VirtualCableManager.IsVbAudioPublisher(new(subject)), $"reject ambiguous or incomplete subject {subject}");
 
+        Equal(VirtualCableVerificationFailure.CertificateRevoked,
+            VirtualCableManager.ClassifyWinTrustStatus(unchecked((int)0x800B010C)), "classify CERT_E_REVOKED");
+        Equal(VirtualCableVerificationFailure.RevocationCheckUnavailable,
+            VirtualCableManager.ClassifyWinTrustStatus(unchecked((int)0x80092013)), "classify CRYPT_E_REVOCATION_OFFLINE");
+        Equal(VirtualCableVerificationFailure.RevocationCheckUnavailable,
+            VirtualCableManager.ClassifyWinTrustStatus(unchecked((int)0x800B010E)), "classify CERT_E_REVOCATION_FAILURE");
+        Equal(VirtualCableVerificationFailure.UntrustedSignature,
+            VirtualCableManager.ClassifyWinTrustStatus(unchecked((int)0x800B0100)), "classify TRUST_E_NOSIGNATURE");
+
         foreach (bool? trusted in new bool?[] { null, false, true })
         {
             using var state = new TestDirectory();
@@ -266,8 +275,8 @@ internal static partial class Program
         devices.Current[(1, 1)] = new(1, 1, "manual mic");
         var restarted = new VirtualCableManager(devices, path);
         var recovery = restarted.LoadPendingChange()!;
-        Check(failed.PendingChange is { RestoreDefaultsOnly: true, AutoSelectCableMic: false } &&
-            recovery.RestoreDefaultsOnly && recovery.Defaults.SequenceEqual(original.Snapshot) && !recovery.RequiresReboot &&
+        Check(failed.PendingChange is { Stage: PendingVirtualCableStage.RestoreOnly, AutoSelectCableMic: false } &&
+            recovery.Stage == PendingVirtualCableStage.RestoreOnly && recovery.Defaults.SequenceEqual(original.Snapshot) && !recovery.RequiresReboot &&
             !recovery.AutoSelectCableMic, "failed setup only retries original defaults after restart");
         static Task NoSelection() => throw new InvalidOperationException("failed setup must never reconcile S3");
         int? waiting = await new VirtualCableManager(original, path)
@@ -290,7 +299,7 @@ internal static partial class Program
             devices.Current[(0, 0)] = null;
             var restarted = new VirtualCableManager(devices, path);
             var pending = restarted.LoadPendingChange()!;
-            Check(pending is { InstallerConfirmed: false, RestoreDefaultsOnly: true, AutoSelectCableMic: false,
+            Check(pending is { Stage: PendingVirtualCableStage.RestoreOnly, AutoSelectCableMic: false,
                 RequiresReboot: false }, "unconfirmed installer can only restore defaults");
             int? result = await restarted.TryCompletePendingChangeAsync(pending, true, true,
                 () => throw new InvalidOperationException("unconfirmed setup must never select CABLE Input"));
@@ -304,17 +313,25 @@ internal static partial class Program
             RequiresReboot: true, InstallerBootSessionId: "old-boot")));
         await Recover();
 
+        // Legacy v2.0.1 boolean JSON must map accurately to the 3-state enum.
+        File.WriteAllText(path, $$"""{"Install":true,"Defaults":{{JsonSerializer.Serialize(defaults.Snapshot)}},"AutoSelectCableMic":true,"RestoreDefaultsOnly":false,"InstallerConfirmed":true,"Completed":false}""");
+        Check(new VirtualCableManager(defaults, path).LoadPendingChange() is { Stage: PendingVirtualCableStage.Confirmed, AutoSelectCableMic: true },
+            "legacy confirmed boolean journal migrates to Confirmed stage");
+        File.WriteAllText(path, $$"""{"Install":true,"Defaults":{{JsonSerializer.Serialize(defaults.Snapshot)}},"AutoSelectCableMic":false,"RestoreDefaultsOnly":true,"InstallerConfirmed":false,"Completed":true}""");
+        Check(new VirtualCableManager(defaults, path).LoadPendingChange() is null && !File.Exists(path),
+            "legacy completed boolean journal is cleaned up on load");
+
         string livePath = Path.Combine(state.Path, "live.json");
         var manager = new VirtualCableManager(defaults, livePath);
         await manager.RunInstallerAndRestoreAsync(true, () =>
         {
             File.Copy(livePath, path); // Snapshot exactly what survives a crash during setup.
             Check(JsonSerializer.Deserialize<PendingVirtualCableChange>(File.ReadAllText(path)) is
-                { RestoreDefaultsOnly: true, AutoSelectCableMic: false, InstallerConfirmed: false },
+                { Stage: PendingVirtualCableStage.RestoreOnly, AutoSelectCableMic: false },
                 "pre-launch journal is restore-only on disk");
             return Task.FromResult(0);
         }, _ => { });
-        Check(manager.LoadPendingChange() is { InstallerConfirmed: true, RestoreDefaultsOnly: false, AutoSelectCableMic: true },
+        Check(manager.LoadPendingChange() is { Stage: PendingVirtualCableStage.Confirmed, AutoSelectCableMic: true },
             "only successful exit enables auto-selection");
         await Recover();
     }
@@ -335,7 +352,7 @@ internal static partial class Program
                 return Task.FromResult(29);
             }, _ => { });
             Check(result is { ExitCode: 29, Cancelled: false, UnrestoredDefaults: 0,
-                PendingChange: { Completed: true, RestoreDefaultsOnly: true, AutoSelectCableMic: false } } &&
+                PendingChange: { Stage: PendingVirtualCableStage.Completed, AutoSelectCableMic: false } } &&
                 File.Exists(path), "preserve installer failure and retry only cleanup while locked");
         }
         finally { locked?.Dispose(); }
@@ -346,11 +363,12 @@ internal static partial class Program
         {
             manager = new VirtualCableManager(devices, path);
             var result = await manager.RunInstallerAndRestoreAsync(true, () => Task.FromResult(0), _ => { });
-            Check(result is { ExitCode: 0, PendingChange: { InstallerConfirmed: true, AutoSelectCableMic: true } },
+            Check(result is { ExitCode: 0, PendingChange: { Stage: PendingVirtualCableStage.Confirmed, AutoSelectCableMic: true } },
                 "successful installer arms one S3 selection");
             var pending = result.PendingChange!;
             int selections = 0;
             int restores = devices.RestoreCalls;
+            PendingVirtualCableChange cleanup;
             using (File.Open(path, FileMode.Open, FileAccess.Read, share))
             {
                 int? completed = await manager.TryCompletePendingChangeAsync(pending, true, true, () =>
@@ -358,31 +376,61 @@ internal static partial class Program
                     selections++;
                     return Task.CompletedTask;
                 });
-                Check(File.Exists(path) && selections == 1 && devices.RestoreCalls == restores + 1,
-                    "perform recovery once even when the journal cannot be deleted");
+                Check(completed is null && File.Exists(path) && File.Exists(path + ".completed") &&
+                    selections == 1 && devices.RestoreCalls == restores + 1,
+                    "perform recovery once and write completion marker when journal cannot be deleted");
                 var restarted = new VirtualCableManager(devices, path);
-                if (share == FileShare.ReadWrite)
-                {
-                    Check(completed == 0 && JsonSerializer.Deserialize<PendingVirtualCableChange>(File.ReadAllBytes(path))
-                        is { Completed: true, AutoSelectCableMic: false } && restarted.LoadPendingChange() is null,
-                        "write a durable completion flag when only delete sharing is denied");
-                }
-                else
-                {
-                    Check(completed is null && manager.LoadPendingChange() is { Completed: true, AutoSelectCableMic: false }
-                        && restarted.LoadPendingChange() is { Completed: true, RestoreDefaultsOnly: true },
-                        "a fully locked journal retains cleanup work across restarts");
-                    Check(await manager.TryCompletePendingChangeAsync(pending, true, true, NoSelection) is null,
-                        "a repeated observation cannot replay the original pending action");
-                }
+                cleanup = manager.LoadPendingChange()!;
+                Check(cleanup is { Stage: PendingVirtualCableStage.Completed, AutoSelectCableMic: false } &&
+                    restarted.LoadPendingChange() is { Stage: PendingVirtualCableStage.Completed, AutoSelectCableMic: false },
+                    "locked journal exposes Completed cleanup state across restarts");
+                Check(await manager.TryCompletePendingChangeAsync(pending, true, true, NoSelection) is null,
+                    "a repeated observation cannot replay the original pending action");
             }
-            if (share == FileShare.Read)
-                Check(await manager.TryCompletePendingChangeAsync(manager.LoadPendingChange()!, false, false, NoSelection) == 0,
-                    "unlock allows cleanup without requiring cable endpoints");
+            Check(await manager.TryCompletePendingChangeAsync(cleanup, false, false, NoSelection) == 0,
+                "unlock allows cleanup without requiring cable endpoints");
             Check(new VirtualCableManager(devices, path).LoadPendingChange() is null &&
                 !Directory.EnumerateFileSystemEntries(state.Path).Any() && devices.RestoreCalls == restores + 1 && selections == 1,
                 "relaunch never repeats restored defaults or auto-selection and retires completion markers");
         }
+
+        // Stale Completed state from install A must never delete install B's live RestoreOnly journal during B.
+        const string bootA = "11111111-2222-3333-4444-555555555555";
+        var raceManager = new VirtualCableManager(devices, path, () => bootA);
+        PendingVirtualCableChange staleCompleted;
+        FileStream? lockA = null;
+        try
+        {
+            var failedA = await raceManager.RunInstallerAndRestoreAsync(true, () =>
+            {
+                lockA = File.OpenRead(path);
+                return Task.FromResult(29);
+            }, _ => { });
+            staleCompleted = failedA.PendingChange!;
+            Check(staleCompleted is { Stage: PendingVirtualCableStage.Completed } && File.Exists(path + ".completed"),
+                "failed install A while locked leaves Completed state and marker");
+        }
+        finally { lockA?.Dispose(); }
+
+        var installerB = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runB = raceManager.RunInstallerAndRestoreAsync(true, () => installerB.Task, _ => { });
+        Check(File.Exists(path) && !File.Exists(path + ".completed"),
+            "starting install B retires A's marker and writes B's RestoreOnly journal");
+
+        // Simulate a stale device-change callback passing A's Completed state while B is waiting for installer exit.
+        Check(await raceManager.TryCompletePendingChangeAsync(staleCompleted, false, false, NoSelection) is null,
+            "stale Completed state must not claim cleanup over B's live journal");
+        Check(File.Exists(path) && new VirtualCableManager(devices, path, () => bootA).LoadPendingChange() is
+            { Stage: PendingVirtualCableStage.RestoreOnly, Install: true } &&
+            new VirtualCableManager(devices, path, () => bootA).LoadPendingChange()!.Defaults.SequenceEqual(devices.Snapshot),
+            "simulated restart mid-install still reads back B's RestoreOnly snapshot");
+
+        installerB.SetResult(3010);
+        var resultB = await runB;
+        Check(resultB is { ExitCode: 3010, PendingChange: { Stage: PendingVirtualCableStage.Confirmed, RequiresReboot: true, InstallerBootSessionId: bootA } } &&
+            new VirtualCableManager(devices, path, () => bootA).LoadPendingChange() is
+            { Stage: PendingVirtualCableStage.Confirmed, RequiresReboot: true, InstallerBootSessionId: bootA },
+            "install B exiting with 3010 preserves Confirmed reboot journal");
     }
 
     private sealed class RestartCableDefaults : IDefaultAudioDeviceRestorer

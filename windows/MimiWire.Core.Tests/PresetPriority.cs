@@ -125,6 +125,130 @@ internal static partial class Program
             }
         }
         finally { File.Delete(log); }
+        await CheckLocalReceiverAndCustomDecouplingAsync();
         Console.WriteLine("PASS S1/S3 sender defaults, explicit active and one-shot selections, ACK isolation and queued preset across reconnect");
+    }
+
+    private static async Task CheckLocalReceiverAndCustomDecouplingAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var ct = timeout.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var phone = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string log = Path.GetTempFileName();
+        var appliedReceivers = new List<MimiWire.Core.Native.MwReceiverConfig>();
+        bool failNextReceiverUpdate = false;
+        try
+        {
+            using var directory = new TestDirectory();
+            string settingsPath = Path.Combine(directory.Path, "settings.json");
+            await using var session = new MimiWireClientSession(null, log, true, null, ephemeralIdentity: true,
+                muteBackend: null, pendingMutePath: null,
+                updateProfileReceiver: (receiver, config) =>
+                {
+                    if (failNextReceiverUpdate)
+                        return MimiWire.Core.Native.MwStatus.InvalidArgument;
+                    appliedReceivers.Add(config);
+                    return receiver.UpdateConfig(config);
+                },
+                settingsStore: new SettingsStore(settingsPath, ephemeral: false));
+            await session.SetVirtualMicEndpointAsync("test-cable");
+
+            // 1. Disconnected queued 55 ms buffer -> connected A -> flushed updates local receivers without proposing.
+            var customBase = new AudioSettings
+            {
+                ActivePreset = "custom",
+                Custom = new CustomAudioProfile(BitrateKbps: 160, TargetBufMs: 40, MaxBufMs: 120, GainDb: 0)
+            };
+            await session.ApplyAudioSettingsAsync(customBase, ct);
+            await using var coordinator = new AppSettingsCoordinator(session, new ManualTimerProvider());
+            appliedReceivers.Clear();
+
+            var queuedOffline = coordinator.SubmitAsync(
+                new(Custom: new(TargetBufMs: 55, MaxBufMs: 120)), debounce: true);
+
+            async Task<(TcpClient Peer, UdpClient Udp, FrameCodec Codec, NetworkStream Stream)> ConnectPeerAsync(PairingMode mode)
+            {
+                var connecting = session.ConnectLanAsync("127.0.0.1", port, autoAcceptSas: true, ct);
+                var accepting = listener.AcceptTcpClientAsync(ct).AsTask();
+                if (await Task.WhenAny(accepting, connecting) == connecting) await connecting;
+                var peer = await accepting;
+                var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+                var stream = peer.GetStream();
+                var (handshake, _) = await BindPhaseFivePeerAsync(stream, udp, phone, ct, mode);
+                await connecting;
+                return (peer, udp, handshake.Codec, stream);
+            }
+
+            var declared = new AudioStreamConfig("opus", 10, 128, 1, "audio", 1);
+            var (peerA, udpA, codecA, streamA) = await ConnectPeerAsync(PairingMode.Sas);
+            try
+            {
+                await SendPhaseFiveControlAsync(streamA, codecA, declared.Control("stream_start", 1), ct);
+                await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == declared, ct);
+                appliedReceivers.Clear();
+
+                await coordinator.FlushAsync()!.WaitAsync(ct);
+                Check(await queuedOffline is { Saved: true, AppliedLocally: true, Error: null },
+                    "offline queued buffer edit applies locally after connect");
+                Check(appliedReceivers.Count == 2 && appliedReceivers.All(c => c.TargetBufMs == 55),
+                    "offline queued 55 ms buffer reaches both native receivers after connect");
+                Equal(RemoteConfigConfirmation.NotRequired, session.GetSnapshot().S1ConfigConfirmation,
+                    "offline queued buffer edit does not propose remote config");
+
+                // 3. Custom active, phone at 128 kbps -> PC tweaks GainDb (+3 dB) -> receiver updates, no config_propose.
+                appliedReceivers.Clear();
+                var gainResult = await coordinator.SubmitAsync(new(Custom: new(GainDb: 3f)));
+                Check(gainResult is { Saved: true, AppliedLocally: true, Error: null },
+                    "local-only gain edit succeeds");
+                Check(appliedReceivers.Count == 2 && appliedReceivers.All(c => MathF.Abs(c.GainDb - 3f) < 0.01f),
+                    "local-only gain edit updates both native receivers");
+                Equal(RemoteConfigConfirmation.NotRequired, session.GetSnapshot().S1ConfigConfirmation,
+                    "local-only gain edit must not trigger remote config_propose");
+
+                // 5. Failed local receiver update retries while connected without triggering remote negotiation.
+                appliedReceivers.Clear();
+                failNextReceiverUpdate = true;
+                var failedBuf = await coordinator.SubmitAsync(new(Custom: new(TargetBufMs: 45)));
+                Check(failedBuf is { Saved: true, AppliedLocally: false }, "simulated local receiver rejection fails apply");
+                failNextReceiverUpdate = false;
+                var retriedBuf = await session.ApplyAudioSettingsWithResultAsync(session.GetAudioSettings(), ct);
+                Check(retriedBuf is { Saved: true, AppliedLocally: true, Error: null },
+                    "pending local receiver apply retries while connected");
+                Check(appliedReceivers.Count == 2 && appliedReceivers.All(c => c.TargetBufMs == 45),
+                    "connected retry updates both native receivers");
+                Equal(RemoteConfigConfirmation.NotRequired, session.GetSnapshot().S1ConfigConfirmation,
+                    "retrying failed local receiver update must not trigger remote negotiation");
+
+                // 4. A queues custom bitrate 256 kbps (debounced) -> reconnect B -> B only tweaks GainDb -> no 256 kbps proposal on B.
+                _ = coordinator.SubmitAsync(new(Custom: new(BitrateKbps: 256)), debounce: true);
+                await session.DisconnectAsync();
+            }
+            finally { codecA.Dispose(); udpA.Dispose(); peerA.Dispose(); }
+
+            var (peerB, udpB, codecB, streamB) = await ConnectPeerAsync(PairingMode.PairedResume);
+            try
+            {
+                await SendPhaseFiveControlAsync(streamB, codecB, declared.Control("stream_start", 1), ct);
+                await WaitSnapshotAsync(session, s => s.PhoneMediaConfig == declared, ct);
+                appliedReceivers.Clear();
+
+                var gainOnB = await coordinator.SubmitAsync(new(Custom: new(GainDb: 1.5f, TargetBufMs: 20)));
+                Check(gainOnB is { Saved: true, AppliedLocally: true, Error: null },
+                    "local edit on B coalesced with A's queued bitrate still applies locally");
+                Check(appliedReceivers.Count == 2 &&
+                    appliedReceivers.All(c => c.TargetBufMs == 20 && MathF.Abs(c.GainDb - 1.5f) < 0.01f),
+                    "B receives updated 20 ms buffer and 1.5 dB gain locally");
+                Equal(RemoteConfigConfirmation.NotRequired, session.GetSnapshot().S1ConfigConfirmation,
+                    "local gain/buffer edit on B must not retarget A's queued 256 kbps proposal to B");
+                Check(!streamB.DataAvailable, "no unexpected config_propose was written to B");
+                await session.DisconnectAsync();
+            }
+            finally { codecB.Dispose(); udpB.Dispose(); peerB.Dispose(); }
+        }
+        finally { File.Delete(log); }
+        Console.WriteLine("PASS local receiver decoupling, local-only Custom edits, connected retry, and cross-connection bleed guard");
     }
 }

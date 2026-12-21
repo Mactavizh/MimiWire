@@ -9,13 +9,12 @@ public partial class App
     private readonly VirtualCableManager virtualCableManager = new(new DefaultAudioDeviceRestorer());
     private readonly SemaphoreSlim virtualCableRecovery = new(1);
     private PendingVirtualCableChange? pendingVirtualCableChange;
-    private Task? cableCleanupRetry;
     private bool manualMicSelectedDuringInstall;
     private Task pendingManualMicPersist = Task.CompletedTask;
     private string? cableRecoveryNotice;
     internal bool VirtualCableBusy => virtualCableOperation is { IsCompleted: false };
-    internal bool VirtualCableRecoveryPending => pendingVirtualCableChange is not null;
-    internal bool VirtualCablePendingRestart => pendingVirtualCableChange is { RestoreDefaultsOnly: false };
+    internal bool VirtualCableRecoveryPending => pendingVirtualCableChange is { Stage: not PendingVirtualCableStage.Completed };
+    internal bool VirtualCablePendingRestart => pendingVirtualCableChange is { Stage: PendingVirtualCableStage.Confirmed };
     internal bool VirtualCableInstallPending => VirtualCablePendingRestart && pendingVirtualCableChange?.Install == true;
     internal string? VirtualCableNotice { get; private set; }
     internal bool OfferVirtualCableHomepage { get; private set; }
@@ -38,7 +37,11 @@ public partial class App
     }
 
     private void OnVirtualCableInventoryChanged(object? sender, AudioDeviceInventoryChange change) =>
-        trayHost?.DispatcherQueue.TryEnqueue(() => _ = ObserveVirtualCablesAsync());
+        trayHost?.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!VirtualCableBusy || pendingVirtualCableChange is { Stage: PendingVirtualCableStage.Confirmed })
+                _ = ObserveVirtualCablesAsync();
+        });
 
     internal void StartVirtualCableChange(bool install)
     {
@@ -55,6 +58,20 @@ public partial class App
         {
             try
             {
+                await virtualCableRecovery.WaitAsync();
+                try
+                {
+                    if (pendingVirtualCableChange is { Stage: PendingVirtualCableStage.Completed } stale)
+                    {
+                        int? cleaned = await virtualCableManager.TryCompletePendingChangeAsync(
+                            stale, false, false, () => Task.CompletedTask);
+                        if (cleaned != 0)
+                            throw new IOException("Previous VB-Cable recovery journal is still locked.");
+                        pendingVirtualCableChange = null;
+                    }
+                }
+                finally { virtualCableRecovery.Release(); }
+
                 bool allowAutoSelectMic = install && SelectedMicEndpointId is null;
                 var result = await Task.Run(() => virtualCableManager.ChangeAsync(install, progress => dispatcher.TryEnqueue(() =>
                 {
@@ -69,14 +86,12 @@ public partial class App
 
                 if (result.UnrestoredDefaults > 0)
                     cableRecoveryNotice = "部分原默认音频设备未能恢复，请检查 Windows 声音设置。";
-                if (result.PendingChange is { Completed: true } cleanup)
-                {
-                    pendingVirtualCableChange = cleanup;
-                    ScheduleCableCleanupRetry();
-                }
                 if (result.Cancelled)
+                {
+                    pendingVirtualCableChange = result.PendingChange;
                     VirtualCableNotice = "已取消管理员授权";
-                else if (result.PendingChange is null or { RestoreDefaultsOnly: true })
+                }
+                else if (result.PendingChange is null or { Stage: not PendingVirtualCableStage.Confirmed })
                 {
                     pendingVirtualCableChange = result.PendingChange;
                     VirtualCableNotice = $"驱动程序返回错误（{result.ExitCode}）。";
@@ -95,9 +110,19 @@ public partial class App
                     await ObserveVirtualCablesAsync();
                 }
             }
-            catch (VirtualCableVerificationException)
+            catch (VirtualCableVerificationException ex)
             {
-                VirtualCableNotice = "无法验证安装程序的数字签名或确认发布者为 VB-Audio。已停止运行，请前往官网手动下载。";
+                VirtualCableNotice = ex.Failure switch
+                {
+                    VirtualCableVerificationFailure.PublisherMismatch =>
+                        "安装程序数字签名发布者不是 VB-Audio，已停止运行，请前往官网手动下载。",
+                    VirtualCableVerificationFailure.CertificateRevoked =>
+                        "安装程序的数字证书已被吊销，已停止运行，请前往官网确认最新版本。",
+                    VirtualCableVerificationFailure.RevocationCheckUnavailable =>
+                        "当前无法完成证书吊销状态检查（请检查网络连接或代理设置），已停止运行，也可前往官网手动下载。",
+                    _ =>
+                        "无法验证安装程序的数字签名，已停止运行，请前往官网手动下载。"
+                };
                 OfferVirtualCableHomepage = true;
             }
             catch (Exception)
@@ -141,20 +166,6 @@ public partial class App
         return VirtualCableNotice is null ? cableRecoveryNotice : $"{VirtualCableNotice} {cableRecoveryNotice}";
     }
 
-    private void ScheduleCableCleanupRetry()
-    {
-        if (cableCleanupRetry is not { IsCompleted: false }) cableCleanupRetry = RetryAsync();
-
-        async Task RetryAsync()
-        {
-            while (!exiting && pendingVirtualCableChange is { Completed: true })
-            {
-                await Task.Delay(TimeSpan.FromSeconds(5));
-                if (pendingVirtualCableChange is { Completed: true }) await ObserveVirtualCablesAsync();
-            }
-        }
-    }
-
     private async Task ObserveVirtualCablesAsync()
     {
         if (exiting || pendingVirtualCableChange is null) return;
@@ -162,10 +173,11 @@ public partial class App
         try
         {
             if (exiting || pendingVirtualCableChange is not { } pending) return;
-            var endpoints = pending.RestoreDefaultsOnly ? [] : await WasapiRenderer.EnumerateEndpointsAsync();
+            bool confirmed = pending.Stage == PendingVirtualCableStage.Confirmed;
+            var endpoints = confirmed ? await WasapiRenderer.EnumerateEndpointsAsync() : [];
             var cable = FindVbCable(endpoints);
-            if (!pending.RestoreDefaultsOnly && pending.Install != (cable is not null)) return;
-            bool capturePresent = !pending.RestoreDefaultsOnly &&
+            if (confirmed && pending.Install != (cable is not null)) return;
+            bool capturePresent = confirmed &&
                 await Task.Run(DefaultAudioDeviceRestorer.HasActiveVbCableCapture);
             int? unrestored = await virtualCableManager.TryCompletePendingChangeAsync(pending,
                 cable is not null, capturePresent, async () =>
@@ -187,7 +199,6 @@ public partial class App
             if (unrestored is null)
             {
                 pendingVirtualCableChange = virtualCableManager.LoadPendingChange() ?? pendingVirtualCableChange;
-                if (pendingVirtualCableChange is { Completed: true }) ScheduleCableCleanupRetry();
                 return;
             }
             if (unrestored == 0) pendingVirtualCableChange = null;

@@ -921,6 +921,66 @@ static bool check_coalesced_pause(mw_codec_t codec, unsigned spacing_us)
            plc && st.plc_frames == plc && !st.underruns && !st.overruns;
 }
 
+static bool check_coalesced_burst_recovery(mw_codec_t codec, unsigned batch_frames)
+{
+    const mw_receiver_config_t cfg = {40, 20, 120, 1, 0.0f, 1};
+    const mw_encoder_config_t ec = {codec, MW_OPUS_AUDIO, 20, 160000,
+                                    codec == MW_CODEC_OPUS ? 2 : 0, 2, 0};
+    mw_receiver_t *rx = mw_receiver_create(&cfg);
+    mw_encoder_t *enc = mw_encoder_create(&ec);
+    CHECK(rx && enc);
+    uint8_t wire[MW_MAX_PAYLOAD];
+    float input[OPUS_FRAMES * MW_CHANNELS], out[MW_BLOCK * 2];
+    enum { PAUSE = 40, RESUME = PAUSE + 25, SETTLE = RESUME + 80, END = RESUME + 500 };
+    const unsigned period = batch_frames * 2;
+    unsigned steady_good = 0, seq = 0;
+    mw_receiver_stats_t st;
+    uint64_t settle_plc = 0, settle_overruns = 0, settle_underruns = 0;
+    for (unsigned i = 0; i < END; ++i) {
+        uint64_t now = i * 10000u;
+        if (i == 0 || i == RESUME) {
+            recovery_tone(input, i == 0 ? 800 : 1200);
+            memcpy(input + MW_BLOCK * MW_CHANNELS, input, sizeof(input) / 2);
+        }
+        unsigned batch = i < PAUSE && i % 2 == 0 ? 1 : 0;
+        if (i >= RESUME && (i - RESUME) % period == 0)
+            batch = batch_frames;
+        for (unsigned j = 0; j < batch; ++j, ++seq) {
+            uint32_t id = seq - 25u;
+            mw_frame_header_t h;
+            CHECK(mw_encoder_encode(enc, input, OPUS_FRAMES, id * OPUS_FRAMES, id,
+                                    &h, wire, sizeof(wire)) == MW_OK);
+            CHECK(mw_receiver_push_packet(rx, &h, wire, h.payload_len, now) == MW_OK);
+        }
+        CHECK(mw_receiver_process(rx, now) == MW_OK);
+        CHECK(mw_receiver_pull_audio(rx, out, MW_BLOCK, i * MW_BLOCK, now) == MW_OK);
+        if (i == PAUSE - 1)
+            CHECK(hears_tone(out, MW_BLOCK, 800));
+        if (i == SETTLE - 1) {
+            mw_receiver_get_stats(rx, &st);
+            settle_plc = st.plc_frames;
+            settle_overruns = st.overruns;
+            settle_underruns = st.underruns;
+        }
+        if (i >= SETTLE)
+            steady_good += hears_tone(out, MW_BLOCK, 1200);
+    }
+    mw_receiver_get_stats(rx, &st);
+    const unsigned steady_blocks = END - SETTLE;
+    const uint64_t max_recovery_overruns = (codec == MW_CODEC_OPUS && batch_frames == 6) ? 1u : 0u;
+    printf("%s adaptive 40/20/120, 250 ms pause, %ux20 ms every %u ms: steady 1200 Hz %u/%u, "
+           "recovery overruns=%llu, steady PLC=%llu, late=%llu\n",
+           codec == MW_CODEC_OPUS ? "Opus RED2" : "PCM", batch_frames, batch_frames * 20u,
+           steady_good, steady_blocks, (unsigned long long)settle_overruns,
+           (unsigned long long)(st.plc_frames - settle_plc), (unsigned long long)st.rx_late_packets);
+    mw_encoder_destroy(enc);
+    mw_receiver_destroy(rx);
+    return steady_good == steady_blocks && st.rx_packets == seq &&
+           settle_overruns <= max_recovery_overruns && settle_underruns == 0 &&
+           st.plc_frames == settle_plc && st.overruns == settle_overruns &&
+           st.underruns == settle_underruns;
+}
+
 static bool check_in_batch_catchup(void)
 {
     const mw_receiver_config_t cfg = receiver_config(30);
@@ -986,6 +1046,10 @@ static void check_recovery(void)
     passed &= check_queued_restart(false);
     passed &= check_coalesced_pause(MW_CODEC_PCM16, 0);
     passed &= check_coalesced_pause(MW_CODEC_OPUS, 100);
+    passed &= check_coalesced_burst_recovery(MW_CODEC_PCM16, 5);
+    passed &= check_coalesced_burst_recovery(MW_CODEC_OPUS, 5);
+    passed &= check_coalesced_burst_recovery(MW_CODEC_PCM16, 6);
+    passed &= check_coalesced_burst_recovery(MW_CODEC_OPUS, 6);
     passed &= check_in_batch_catchup();
     fflush(stdout);
     CHECK(passed);
