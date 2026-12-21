@@ -60,7 +60,7 @@ flowchart LR
 | `scripts/package_release.ps1` | 双端一键发布打包脚本（Windows 便携 ZIP + Android 签名 APK + 16 KB 对齐校验 + `SHA256SUMS.txt`） |
 | `tests/golden/` | 跨端握手、加密帧、防重放与 Opus 互解黄金向量及 Python 校验脚本 |
 | `docs/specs/` | 7 份冻结底层协议与架构契约及审计笔记 |
-| `docs/reports/` | 各阶段与各版本（Phase 0 / Phase 3 / Phase 5 / v1.1.0 / v2.0.0）公开验收报告 |
+| `docs/reports/` | 各阶段与各版本（Phase 0 / Phase 3 / Phase 5 / v1.1.0 / v2.0.0 / v2.0.1）公开验收报告 |
 
 ---
 
@@ -136,7 +136,7 @@ Pop-Location
 ### 5.1 本地开发测试打包
 仅限本地自测使用，显式允许生成/复用隔离缓存中的开发密钥：
 ```powershell
-.\scripts\package_release.ps1 -Version "2.0.0-dev" -SkipCoreRebuild -AllowGenerateDevKeystore
+.\scripts\package_release.ps1 -Version "2.0.1-dev" -SkipCoreRebuild -AllowGenerateDevKeystore
 ```
 
 ### 5.2 正式 Release 打包（强制证书指纹连续性）
@@ -148,7 +148,7 @@ $env:MIMIWIRE_KEY_ALIAS     = "<key alias>"
 $env:MIMIWIRE_KEY_PASS      = "<key 密码>"
 
 .\scripts\package_release.ps1 `
-    -Version "2.0.0" `
+    -Version "2.0.1" `
     -SkipCoreRebuild `
     -ExpectedCertSha256 "<64位小写十六进制证书SHA-256指纹>"
 ```

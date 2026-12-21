@@ -692,7 +692,7 @@ public sealed partial class MainWindow : Window
                 "settings" => pairedList!.Children[0] is FrameworkElement first && first.ActualHeight >= 62 &&
                     first.TransformToVisual(pairedList).TransformPoint(new Point()).Y >= 0 &&
                     FitsViewport(pairedToggle!) && FitsViewport(first) && DeviceName("SAMPLE-A") == "SAMPLE-A",
-                "about" => aboutVersionText is { Text: "v2.0.0" },
+                "about" => aboutVersionText is { Text: "v2.0.1" },
                 _ => true
             };
             if (!fits) return false;

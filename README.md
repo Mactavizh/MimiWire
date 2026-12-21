@@ -83,14 +83,17 @@ Push-Location android
 Pop-Location
 
 # 5. 本地开发打包（自动生成隔离开发密钥；正式发版请务必显式提供原发布密钥与 -ExpectedCertSha256）
-.\scripts\package_release.ps1 -Version "2.0.0" -SkipCoreRebuild -AllowGenerateDevKeystore
+.\scripts\package_release.ps1 -Version "2.0.1" -SkipCoreRebuild -AllowGenerateDevKeystore
 ```
 
 ---
 
 ## 版本演进
 
-- **v2.0.0**（当前正式版）：双端消费级 UI/UX 全面重构、扁平新图标与 Material You 单色图标、纯 Win32 托盘与声波图标、清爽便携启动器目录、合规 VB-Cable 一键助手与新手引导（详见 [v2.0.0 报告](docs/reports/V2_0_REPORT.md)）。
+完整变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+- **v2.0.1**（当前正式版）：深度稳定性与安全加固版本——修复 20 ms 高保真 UDP 编码超预算丢包与接收端采集暂停/时钟漂移长期失步；加固 Windows 日志/连接/设置队列与双端 Busy 自动重连/监听容错；补齐 Android 通知栏独立停麦、崩溃安全静音恢复、拔耳机防外放与 WAV 录音完整性警示；双端预设协商三层解耦并接入 Android 接收端缓冲；强化 VB-Cable 提权前 Authenticode 发布者验签与恢复状态机（详见 [v2.0.1 报告](docs/reports/V2_0_1_REPORT.md)）。
+- **v2.0.0**：双端消费级 UI/UX 全面重构、扁平新图标与 Material You 单色图标、纯 Win32 托盘与声波图标、清爽便携启动器目录、合规 VB-Cable 一键助手与新手引导（详见 [v2.0.0 报告](docs/reports/V2_0_REPORT.md)）。
 - **v1.1.0**：双端源端静音修复（Android `ADJUST_MUTE`/`USAGE_ASSISTANT` 隔离 + Win11 崩溃安全扬声器静音）与双端 `0%–200%` 独立音量调节（详见 [v1.1.0 报告](docs/reports/V1_1_REPORT.md)）。
 - **v1.0.0（Phase 5）**：电脑麦克风 → 手机监听/WAV 内录（S4）、先探后切热切换、实时抖动/水位曲线与静默入托盘自启（详见 [Phase 5 报告](docs/reports/PHASE5_REPORT.md)）。
 

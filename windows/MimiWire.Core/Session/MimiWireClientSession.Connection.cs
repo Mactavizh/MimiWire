@@ -185,7 +185,7 @@ public sealed partial class MimiWireClientSession
             connection.SendJson(new
             {
                 v = 1, op = "hello", device_id = deviceId, device_name = Environment.MachineName, platform = "win11",
-                app_ver = "2.0.0", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
+                app_ver = "2.0.1", capabilities = new[] { "opus", "pcm16", "red", "bt_rfcomm" }
             });
             await AwaitPhaseAsync(connection.Hello.Task, io, dsp, setup.Token).ConfigureAwait(false);
             if (udp)
