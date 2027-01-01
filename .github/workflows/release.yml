@@ -63,15 +63,21 @@ jobs:
             RELEASE_TAG="v${RELEASE_VERSION}"
           fi
 
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9._-]+)?$ ]]; then
-            echo "::error::Invalid release version '$RELEASE_VERSION'. Expected semantic version X.Y.Z."
+          if (( ${#RELEASE_VERSION} == 0 || ${#RELEASE_VERSION} > 32 )); then
+            echo "::error::Invalid release version '$RELEASE_VERSION'. Version length must be between 1 and 32 characters."
+            exit 1
+          fi
+
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$RELEASE_VERSION" =~ $SEMVER_RE ]]; then
+            echo "::error::Invalid release version '$RELEASE_VERSION'. Expected semantic version X.Y.Z with optional -prerelease and +build metadata (max 32 chars)."
             exit 1
           fi
 
           python3 scripts/verify_version_parity.py --version "$RELEASE_VERSION"
 
           IS_PRERELEASE="false"
-          if [[ "$RELEASE_VERSION" == *-* ]]; then
+          if [[ "${RELEASE_VERSION%%+*}" == *-* ]]; then
             IS_PRERELEASE="true"
           fi
 
@@ -87,10 +93,16 @@ jobs:
     runs-on: windows-latest
     env:
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-      MIMIWIRE_CACHE_ROOT: ${{ runner.temp }}\mimiwire-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Initialize Windows cache root
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheRoot = Join-Path $env:RUNNER_TEMP "mimiwire-cache"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "MIMIWIRE_CACHE_ROOT=$cacheRoot" -Encoding utf8
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
@@ -118,6 +130,19 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           .\core\build_win.ps1
+
+      - name: Run native Windows C core tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testCoreExe = "core\build\win-x64\test_core.exe"
+          if (-not (Test-Path -LiteralPath $testCoreExe -PathType Leaf)) {
+            throw "Expected compiled native core test executable not found: $testCoreExe"
+          }
+          & $testCoreExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "Native C core test suite ($testCoreExe) failed with exit code $LASTEXITCODE"
+          }
 
       - name: Verify golden protocol and Opus vectors
         shell: pwsh
@@ -149,6 +174,7 @@ jobs:
             -Version $env:RELEASE_VERSION `
             -OutDir $outDir `
             -SkipCoreRebuild `
+            -SkipCoreTests `
             -SkipAndroid
 
           $zipPath = Join-Path $outDir "MimiWire-v$($env:RELEASE_VERSION)-win-x64-portable.zip"
@@ -294,7 +320,12 @@ jobs:
           echo "Verified APK signature and certificate SHA-256 continuity."
 
           # 2. Verify CommandReceiver is excluded from Release APK manifest and DEX
-          if "$AAPT2" dump xmltree "$BUILT_APK" --file AndroidManifest.xml | grep -q "CommandReceiver"; then
+          MANIFEST_DUMP="$("$AAPT2" dump xmltree "$BUILT_APK" --file AndroidManifest.xml)"
+          if [[ -z "${MANIFEST_DUMP//[[:space:]]/}" ]]; then
+            echo "::error::aapt2 dump xmltree produced empty output for AndroidManifest.xml."
+            exit 1
+          fi
+          if [[ "$MANIFEST_DUMP" == *"CommandReceiver"* ]]; then
             echo "::error::Release APK manifest must not contain debug CommandReceiver."
             exit 1
           fi

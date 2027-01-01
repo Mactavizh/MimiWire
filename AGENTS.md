@@ -94,7 +94,7 @@ python scripts\verify_version_parity.py --version 2.0.1
 ### 5.3 CI 门禁与本地验证对等
 CI 与 `scripts/package_release.ps1` 执行一致的快速失败门禁，任一环节不通过即终止发布：
 1. **四清单版本一致与合规文件**：校验 `windows/MimiWire.App/MimiWire.App.csproj`、`windows/MimiWire.Launcher/MimiWire.Launcher.csproj`、`windows/MimiWire.Launcher/Launcher.rc` 与 `android/app/build.gradle.kts` 版本一致，且仓库根目录存在 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。
-2. **Windows 门禁**：编译原生 C 核心（`core/build_win.ps1`）、运行 `tests/golden/verify_vectors.py` 与 `windows/MimiWire.Core.Tests`，随后调用 `scripts/package_release.ps1 -SkipAndroid` 打包便携 ZIP 并核验 `LICENSE` / `THIRD_PARTY_NOTICES.txt` 入包。
+2. **Windows 门禁**：编译原生 C 核心（`core/build_win.ps1`）、执行原生 C 核心单测（`core/build/win-x64/test_core.exe`）、运行 `tests/golden/verify_vectors.py` 与 `windows/MimiWire.Core.Tests`，随后调用 `scripts/package_release.ps1 -SkipCoreRebuild -SkipCoreTests -SkipAndroid` 打包便携 ZIP 并核验 `LICENSE` / `THIRD_PARTY_NOTICES.txt` 入包（本地直接运行 `scripts/package_release.ps1` 默认仍完整执行原生编译测试与 `MimiWire.Core.Tests`）。
 3. **Android 门禁**：执行 `:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`，校验 `apksigner` 证书 SHA-256 连续性、确认 Release APK 清单与 DEX 零 `CommandReceiver`，并对全部 `lib/arm64-v8a/*.so`（含 `libmimiwire_core.so` 与 `libmimiwire_jni.so`）执行 `llvm-readelf` 16 KB（`0x4000`）ELF `PT_LOAD` 对齐校验。
 
 本地发版前预检命令：

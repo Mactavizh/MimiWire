@@ -17,7 +17,12 @@ import re
 import sys
 
 
-SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9._-]+)?$")
+MAX_VERSION_LENGTH = 32
+SEMVER_RE = re.compile(
+    r"^([0-9]+)\.([0-9]+)\.([0-9]+)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 
 
 def check_csproj(path: Path, expected_version: str, expected_four_part: str) -> list[str]:
@@ -110,15 +115,25 @@ def check_compliance_files(repo_root: Path) -> list[str]:
     return errors
 
 
-def verify_repo(repo_root: Path, expected_version: str) -> list[str]:
-    version = expected_version.strip()
+def normalize_version(raw_version: str) -> str:
+    version = raw_version.strip()
     if version.startswith("v"):
         version = version[1:]
+    return version
+
+
+def verify_repo(repo_root: Path, expected_version: str) -> list[str]:
+    version = normalize_version(expected_version)
+
+    if not version or len(version) > MAX_VERSION_LENGTH:
+        return [
+            f"Invalid version '{expected_version}'. Version length must be between 1 and {MAX_VERSION_LENGTH} characters."
+        ]
 
     match = SEMVER_RE.match(version)
     if not match:
         return [
-            f"Invalid version '{expected_version}'. Expected X.Y.Z with optional -prerelease/+build suffix."
+            f"Invalid version '{expected_version}'. Expected X.Y.Z with optional -prerelease and +build metadata (max {MAX_VERSION_LENGTH} chars)."
         ]
 
     major, minor, patch = match.group(1), match.group(2), match.group(3)
@@ -182,7 +197,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    normalized = args.version.strip().lstrip("v")
+    normalized = normalize_version(args.version)
     print(
         f"PASS: All 4 manifests match version '{normalized}' and LICENSE + THIRD_PARTY_NOTICES.txt are present."
     )

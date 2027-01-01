@@ -1,22 +1,28 @@
-param(
+﻿param(
     [string]$Version = "2.0.1",
     [string]$OutDir = "",
     [switch]$SkipCoreRebuild,
+    [switch]$SkipCoreTests,
     [switch]$SkipAndroid,
     [switch]$AllowGenerateDevKeystore,
     [string]$ExpectedCertSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
-if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') {
-    throw "Invalid Version '$Version'. Allowed pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$"
+$MaxVersionLength = 32
+$SemVerPattern = '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
+if ([string]::IsNullOrEmpty($Version) -or $Version.Length -gt $MaxVersionLength) {
+    throw "Invalid Version '$Version'. Version length must be between 1 and $MaxVersionLength characters."
+}
+if ($Version -notmatch $SemVerPattern) {
+    throw "Invalid Version '$Version'. Expected semantic version X.Y.Z with optional -prerelease and +build metadata (max $MaxVersionLength chars)."
 }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 function Assert-ReleaseManifestParity([string]$RootPath, [string]$ExpectedVersion) {
-    if ($ExpectedVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9._-]+)?$') {
-        throw "Invalid semantic version '$ExpectedVersion'. Expected X.Y.Z with optional -prerelease/+build suffix."
+    if ([string]::IsNullOrEmpty($ExpectedVersion) -or $ExpectedVersion.Length -gt $MaxVersionLength -or $ExpectedVersion -notmatch $SemVerPattern) {
+        throw "Invalid semantic version '$ExpectedVersion'. Expected X.Y.Z with optional -prerelease and +build metadata (max $MaxVersionLength chars)."
     }
     $fourPartDot = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
     $fourPartComma = "$($Matches[1]),$($Matches[2]),$($Matches[3]),0"
@@ -131,18 +137,28 @@ Write-Host "=== MimiWire v$Version Portable & Release Packager ===" -ForegroundC
 New-Item -ItemType Directory -Force $OutDirFull | Out-Null
 $ProducedArtifacts = [System.Collections.Generic.List[string]]::new()
 
-# 1. Native C core (mimiwire_core.dll)
+# 1. Native C core (mimiwire_core.dll) & native C core tests (test_core.exe)
 if (-not $SkipCoreRebuild) {
-    Write-Host "[1/4] Building native Windows core (mimiwire_core.dll)..."
+    Write-Host "[1/4] Building native Windows core (mimiwire_core.dll) and running native tests..."
     & (Join-Path $RepoRoot "core\build_win.ps1")
     if ($LASTEXITCODE -ne 0) { throw "core\build_win.ps1 failed ($LASTEXITCODE)" }
+    $TestCoreExe = Join-Path $RepoRoot "core\build\win-x64\test_core.exe"
+    if (-not (Test-Path -LiteralPath $TestCoreExe -PathType Leaf)) {
+        throw "Expected compiled native core test executable not found: $TestCoreExe"
+    }
+    & $TestCoreExe
+    if ($LASTEXITCODE -ne 0) { throw "Native C core test suite ($TestCoreExe) failed ($LASTEXITCODE)" }
 }
 
 # 2. Windows Core Unit Tests & Unpackaged Self-Contained WinUI 3 Portable Package
-Write-Host "[2/4] Running Windows Core tests and publishing Windows 11 x64 self-contained WinUI 3 app..."
-$CoreTestsProj = Join-Path $RepoRoot "windows\MimiWire.Core.Tests\MimiWire.Core.Tests.csproj"
-dotnet run --project $CoreTestsProj -c Release -p:Platform=x64
-if ($LASTEXITCODE -ne 0) { throw "MimiWire.Core.Tests failed ($LASTEXITCODE)" }
+if (-not $SkipCoreTests) {
+    Write-Host "[2/4] Running Windows Core tests and publishing Windows 11 x64 self-contained WinUI 3 app..."
+    $CoreTestsProj = Join-Path $RepoRoot "windows\MimiWire.Core.Tests\MimiWire.Core.Tests.csproj"
+    dotnet run --project $CoreTestsProj -c Release -p:Platform=x64
+    if ($LASTEXITCODE -ne 0) { throw "MimiWire.Core.Tests failed ($LASTEXITCODE)" }
+} else {
+    Write-Host "[2/4] Publishing Windows 11 x64 self-contained WinUI 3 app (Core tests skipped via -SkipCoreTests)..."
+}
 
 $AppProj = Join-Path $RepoRoot "windows\MimiWire.App\MimiWire.App.csproj"
 $LauncherProj = Join-Path $RepoRoot "windows\MimiWire.Launcher\MimiWire.Launcher.csproj"
