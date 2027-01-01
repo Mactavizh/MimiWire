@@ -67,4 +67,42 @@ Pop-Location
 
 # 5. 如修改了 core/ 或加密/帧代码，追加黄金向量校验
 python tests\golden\verify_vectors.py
+
+# 6. 发版前校验四份清单版本号一致性与合规文件（与 CI validate 任务对等）
+python scripts\verify_version_parity.py --version 2.0.1
 ```
+
+---
+
+## 5. 自动化发布流水线与本地校验对等
+
+仓库通过 `.github/workflows/release.yml` 实现基于 Git 标签（`v*`，如 `v2.0.2`）的自动化发布，同时支持 `workflow_dispatch` 手动触发演练验证（演练模式仅构建与验证产物，不创建 GitHub Release）。
+
+### 5.1 权限最小化与作业隔离
+- 工作流顶层强制 `permissions: contents: read`；`validate`、`build-windows`、`build-android` 三个作业均不持有写权限。
+- 仅最终 `publish` 作业授予 `contents: write`、`id-token: write` 与 `attestations: write`，用于生成 `SHA256SUMS.txt`、通过 `actions/attest-build-provenance` 签发 SLSA 构建溯源证明并创建 GitHub Release。
+- Windows 与 Android 构建隔离在独立作业中，分别上传互不冲突的产物名称 `mimiwire-win-x64-portable` 与 `mimiwire-android-arm64-apk`。
+
+### 5.2 必需的发布 Secrets（建议在 `release` Environment 中配置）
+正式 Android 签名严禁回退到未签名 APK 或自动生成的开发密钥；CI 发布需配置以下 5 项 Secrets（建议放入 GitHub Environment `release` 并按需开启人工审批）：
+- `MIMIWIRE_KEYSTORE_BASE64`：正式发布 Keystore 文件的 Base64 编码内容（作业中解码至临时路径并在 `always()` 步骤中强制删除）；
+- `MIMIWIRE_KEYSTORE_PASS`：Keystore 密码；
+- `MIMIWIRE_KEY_ALIAS`：发布签名 Alias；
+- `MIMIWIRE_KEY_PASS`：发布签名 Key 密码；
+- `MIMIWIRE_EXPECTED_CERT_SHA256`：64 位十六进制证书 SHA-256 指纹锁，用于 `apksigner verify` 强制校验升级签名连续性。
+
+### 5.3 CI 门禁与本地验证对等
+CI 与 `scripts/package_release.ps1` 执行一致的快速失败门禁，任一环节不通过即终止发布：
+1. **四清单版本一致与合规文件**：校验 `windows/MimiWire.App/MimiWire.App.csproj`、`windows/MimiWire.Launcher/MimiWire.Launcher.csproj`、`windows/MimiWire.Launcher/Launcher.rc` 与 `android/app/build.gradle.kts` 版本一致，且仓库根目录存在 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。
+2. **Windows 门禁**：编译原生 C 核心（`core/build_win.ps1`）、执行原生 C 核心单测（`core/build/win-x64/test_core.exe`）、运行 `tests/golden/verify_vectors.py` 与 `windows/MimiWire.Core.Tests`，随后调用 `scripts/package_release.ps1 -SkipCoreRebuild -SkipCoreTests -SkipAndroid` 打包便携 ZIP 并核验 `LICENSE` / `THIRD_PARTY_NOTICES.txt` 入包（本地直接运行 `scripts/package_release.ps1` 默认仍完整执行原生编译测试与 `MimiWire.Core.Tests`）。
+3. **Android 门禁**：执行 `:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`，校验 `apksigner` 证书 SHA-256 连续性、确认 Release APK 清单与 DEX 零 `CommandReceiver`，并对全部 `lib/arm64-v8a/*.so`（含 `libmimiwire_core.so` 与 `libmimiwire_jni.so`）执行 `llvm-readelf` 16 KB（`0x4000`）ELF `PT_LOAD` 对齐校验。
+
+本地发版前预检命令：
+```powershell
+# 1. 校验四清单版本与合规文件
+python scripts\verify_version_parity.py --version 2.0.1
+
+# 2. 本地完整双端打包与门禁预检（正式密钥模式需提供全部 MIMIWIRE_KEYSTORE_* 与 -ExpectedCertSha256）
+.\scripts\package_release.ps1 -Version "2.0.1" -ExpectedCertSha256 "<64位十六进制SHA-256>"
+```
+
