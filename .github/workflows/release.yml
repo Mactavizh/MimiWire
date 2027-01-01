@@ -440,6 +440,7 @@ jobs:
             "$WIN_ZIP" \
             "$ANDROID_APK" \
             "$SUMS_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "MimiWire ${RELEASE_TAG}" \
             --generate-notes \
