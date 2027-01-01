@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Version = "2.0.1",
     [string]$OutDir = "",
     [switch]$SkipCoreRebuild,
@@ -13,6 +13,104 @@ if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') {
 }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+function Assert-ReleaseManifestParity([string]$RootPath, [string]$ExpectedVersion) {
+    if ($ExpectedVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9._-]+)?$') {
+        throw "Invalid semantic version '$ExpectedVersion'. Expected X.Y.Z with optional -prerelease/+build suffix."
+    }
+    $fourPartDot = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+    $fourPartComma = "$($Matches[1]),$($Matches[2]),$($Matches[3]),0"
+    $errors = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($relProj in @("windows\MimiWire.App\MimiWire.App.csproj", "windows\MimiWire.Launcher\MimiWire.Launcher.csproj")) {
+        $projPath = Join-Path $RootPath $relProj
+        if (-not (Test-Path -LiteralPath $projPath -PathType Leaf)) {
+            $errors.Add("${relProj}: file not found")
+            continue
+        }
+        $content = Get-Content -LiteralPath $projPath -Raw -Encoding UTF8
+        $checks = @(
+            @{ Tag = "Version"; Expected = $ExpectedVersion },
+            @{ Tag = "AssemblyVersion"; Expected = $fourPartDot },
+            @{ Tag = "FileVersion"; Expected = $fourPartDot }
+        )
+        foreach ($chk in $checks) {
+            $m = [regex]::Match($content, "<$($chk.Tag)>([^<]+)</$($chk.Tag)>")
+            if (-not $m.Success) {
+                $errors.Add("${relProj}: missing <$($chk.Tag)> (expected '$($chk.Expected)')")
+            } elseif ($m.Groups[1].Value.Trim() -ne $chk.Expected) {
+                $errors.Add("${relProj}: <$($chk.Tag)> is '$($m.Groups[1].Value.Trim())', expected '$($chk.Expected)'")
+            }
+        }
+    }
+
+    $rcRel = "windows\MimiWire.Launcher\Launcher.rc"
+    $rcPath = Join-Path $RootPath $rcRel
+    if (-not (Test-Path -LiteralPath $rcPath -PathType Leaf)) {
+        $errors.Add("${rcRel}: file not found")
+    } else {
+        $rcContent = Get-Content -LiteralPath $rcPath -Raw -Encoding UTF8
+        foreach ($field in @("FILEVERSION", "PRODUCTVERSION")) {
+            $m = [regex]::Match($rcContent, "(?m)^\s*$field\s+([0-9,\s]+?)\s*$")
+            if (-not $m.Success) {
+                $errors.Add("${rcRel}: missing $field (expected '$fourPartComma')")
+            } else {
+                $actual = ($m.Groups[1].Value -replace '\s+', '')
+                if ($actual -ne $fourPartComma) {
+                    $errors.Add("${rcRel}: $field is '$actual', expected '$fourPartComma'")
+                }
+            }
+        }
+        foreach ($pair in @(
+            @{ Key = "FileVersion"; Expected = $fourPartDot },
+            @{ Key = "ProductVersion"; Expected = $ExpectedVersion }
+        )) {
+            $m = [regex]::Match($rcContent, "VALUE\s+`"$($pair.Key)`"\s*,\s*`"([^`"]+)`"")
+            if (-not $m.Success) {
+                $errors.Add("${rcRel}: missing VALUE `"$($pair.Key)`" (expected '$($pair.Expected)')")
+            } elseif ($m.Groups[1].Value.Trim() -ne $pair.Expected) {
+                $errors.Add("${rcRel}: VALUE `"$($pair.Key)`" is '$($m.Groups[1].Value.Trim())', expected '$($pair.Expected)'")
+            }
+        }
+    }
+
+    $gradleRel = "android\app\build.gradle.kts"
+    $gradlePath = Join-Path $RootPath $gradleRel
+    if (-not (Test-Path -LiteralPath $gradlePath -PathType Leaf)) {
+        $errors.Add("${gradleRel}: file not found")
+    } else {
+        $gradleContent = Get-Content -LiteralPath $gradlePath -Raw -Encoding UTF8
+        $codeMatch = [regex]::Match($gradleContent, '(?m)^\s*versionCode\s*=\s*(\d+)\s*$')
+        if (-not $codeMatch.Success) {
+            $errors.Add("${gradleRel}: missing integer versionCode")
+        } elseif ([int]$codeMatch.Groups[1].Value -lt 1) {
+            $errors.Add("${gradleRel}: versionCode must be >= 1, got $($codeMatch.Groups[1].Value)")
+        }
+        $nameMatch = [regex]::Match($gradleContent, '(?m)^\s*versionName\s*=\s*"([^"]+)"\s*$')
+        if (-not $nameMatch.Success) {
+            $errors.Add("${gradleRel}: missing versionName (expected '$ExpectedVersion')")
+        } elseif ($nameMatch.Groups[1].Value.Trim() -ne $ExpectedVersion) {
+            $errors.Add("${gradleRel}: versionName is '$($nameMatch.Groups[1].Value.Trim())', expected '$ExpectedVersion'")
+        }
+    }
+
+    if ($errors.Count -gt 0) {
+        throw ("Version parity check failed for v${ExpectedVersion}:`n  - " + ($errors -join "`n  - "))
+    }
+}
+
+function Assert-ComplianceFiles([string]$RootPath) {
+    foreach ($noticeFile in @("LICENSE", "THIRD_PARTY_NOTICES.txt")) {
+        $srcNotice = Join-Path $RootPath $noticeFile
+        if (-not (Test-Path -LiteralPath $srcNotice -PathType Leaf)) {
+            throw "Required compliance file missing from repository root: $srcNotice"
+        }
+    }
+}
+
+Assert-ReleaseManifestParity -RootPath $RepoRoot -ExpectedVersion $Version
+Assert-ComplianceFiles -RootPath $RepoRoot
+
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot "dist"
 }
@@ -40,8 +138,12 @@ if (-not $SkipCoreRebuild) {
     if ($LASTEXITCODE -ne 0) { throw "core\build_win.ps1 failed ($LASTEXITCODE)" }
 }
 
-# 2. Windows Unpackaged Self-Contained WinUI 3 Portable Package
-Write-Host "[2/4] Publishing Windows 11 x64 self-contained WinUI 3 app..."
+# 2. Windows Core Unit Tests & Unpackaged Self-Contained WinUI 3 Portable Package
+Write-Host "[2/4] Running Windows Core tests and publishing Windows 11 x64 self-contained WinUI 3 app..."
+$CoreTestsProj = Join-Path $RepoRoot "windows\MimiWire.Core.Tests\MimiWire.Core.Tests.csproj"
+dotnet run --project $CoreTestsProj -c Release -p:Platform=x64
+if ($LASTEXITCODE -ne 0) { throw "MimiWire.Core.Tests failed ($LASTEXITCODE)" }
+
 $AppProj = Join-Path $RepoRoot "windows\MimiWire.App\MimiWire.App.csproj"
 $LauncherProj = Join-Path $RepoRoot "windows\MimiWire.Launcher\MimiWire.Launcher.csproj"
 $StageDir = Resolve-ChildPath $OutDirFull "MimiWire-v$Version-win-x64-portable"
@@ -80,8 +182,13 @@ For the phone microphone, install VB-Cable in Settings and select CABLE Output i
 Set-Content -LiteralPath (Join-Path $StageDir "README.txt") -Value $ReadmePortable -Encoding UTF8
 foreach ($noticeFile in @("LICENSE", "THIRD_PARTY_NOTICES.txt")) {
     $srcNotice = Join-Path $RepoRoot $noticeFile
-    if (Test-Path -LiteralPath $srcNotice -PathType Leaf) {
-        Copy-Item -LiteralPath $srcNotice -Destination (Join-Path $StageDir $noticeFile) -Force
+    if (-not (Test-Path -LiteralPath $srcNotice -PathType Leaf)) {
+        throw "Required compliance file missing from repository root: $srcNotice"
+    }
+    $destNotice = Join-Path $StageDir $noticeFile
+    Copy-Item -LiteralPath $srcNotice -Destination $destNotice -Force
+    if (-not (Test-Path -LiteralPath $destNotice -PathType Leaf)) {
+        throw "Required compliance file missing from staged portable directory: $destNotice"
     }
 }
 
@@ -131,8 +238,8 @@ if (-not $SkipAndroid) {
 
     Push-Location (Join-Path $RepoRoot "android")
     try {
-        & .\gradlew.bat assembleRelease --no-daemon
-        if ($LASTEXITCODE -ne 0) { throw "gradlew assembleRelease failed ($LASTEXITCODE)" }
+        & .\gradlew.bat :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease --no-daemon
+        if ($LASTEXITCODE -ne 0) { throw "gradlew :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease failed ($LASTEXITCODE)" }
     }
     finally { Pop-Location }
 
